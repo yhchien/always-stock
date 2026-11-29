@@ -5,7 +5,8 @@ on:
   # TAIFEX after-hours data is complete at 05:00 Taiwan time; this leaves a
   # 90-minute publication buffer before the pre-market prediction.
   schedule:
-    - cron: "30 22 * * 1-5"
+    # UTC Sunday-Thursday = Taiwan Monday-Friday.
+    - cron: "30 22 * * 0-4"
   workflow_dispatch:
     inputs:
       target_date:

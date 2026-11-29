@@ -52,6 +52,7 @@ from app.models import (  # noqa: E402
     MarketCalendarPrediction,
     MarketCalendarRawData,
 )
+from tools.download_market_calendar_data import fetch_taiex  # noqa: E402
 
 logger = logging.getLogger("market_calendar_daily")
 
@@ -71,6 +72,13 @@ def _result_status(predicted: Optional[str], actual: Optional[str], actual_retur
     if actual_return is not None and abs(actual_return) <= 0.30:
         return "tolerated"
     return "incorrect"
+
+
+def _is_taiwan_trading_day(target_date: date) -> bool:
+    """Check the Taiwan calendar before attempting an overnight forecast."""
+    probe = fetch_taiex(target_date - timedelta(days=10), target_date)
+    dates = pd.to_datetime(probe["trade_date"], errors="coerce").dt.date
+    return target_date in {value for value in dates if value is not None}
 
 
 def _factor_snapshot(row: pd.Series) -> Dict[str, Any]:
@@ -477,6 +485,15 @@ def main() -> int:
     parser.add_argument("--history-days", type=int, default=120)
     args = parser.parse_args()
     target_date = args.target_date or datetime.now(ZoneInfo("Asia/Taipei")).date()
+    if not _is_taiwan_trading_day(target_date):
+        result = {
+            "status": "skipped",
+            "reason": "target date is not a Taiwan trading day",
+            "target_date": target_date.isoformat(),
+        }
+        logger.info("market-calendar skipped non-trading target date %s", target_date)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
     result = generate_daily_prediction(target_date, history_days=args.history_days)
     print(json.dumps(result, ensure_ascii=False))
     return 0
