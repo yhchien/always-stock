@@ -52,7 +52,6 @@ from app.models import (  # noqa: E402
     MarketCalendarPrediction,
     MarketCalendarRawData,
 )
-from tools.download_market_calendar_data import fetch_taiex  # noqa: E402
 
 logger = logging.getLogger("market_calendar_daily")
 
@@ -74,11 +73,16 @@ def _result_status(predicted: Optional[str], actual: Optional[str], actual_retur
     return "incorrect"
 
 
-def _is_taiwan_trading_day(target_date: date) -> bool:
-    """Check the Taiwan calendar before attempting an overnight forecast."""
-    probe = fetch_taiex(target_date - timedelta(days=10), target_date)
-    dates = pd.to_datetime(probe["trade_date"], errors="coerce").dt.date
-    return target_date in {value for value in dates if value is not None}
+def _default_target_date(now: date) -> date:
+    """Resolve the scheduled run's target, including Saturday -> Monday."""
+    if now.weekday() == 5:  # Saturday: Friday night forecasts Monday.
+        return now + timedelta(days=2)
+    return now
+
+
+def _is_weekday(target_date: date) -> bool:
+    """Avoid trying to create a regular-session forecast on weekends."""
+    return target_date.weekday() < 5
 
 
 def _factor_snapshot(row: pd.Series) -> Dict[str, Any]:
@@ -309,9 +313,9 @@ def generate_daily_prediction(target_date: date, history_days: int = 120) -> Dic
         raise RuntimeError(f"missing signal row for {signal_date.date()}")
     signal_row = signal_rows.iloc[0].copy()
     overnight_target = _next_overnight_date(overnight, signal_date)
-    if overnight_target != target_date:
+    if overnight_target is None or overnight_target > target_date:
         raise RuntimeError(
-            f"target date {target_date} is not the next completed overnight session "
+            f"target date {target_date} has no completed overnight session "
             f"after {signal_date.date()} (found {overnight_target})"
         )
 
@@ -484,11 +488,12 @@ def main() -> int:
     parser.add_argument("--target-date", type=date.fromisoformat)
     parser.add_argument("--history-days", type=int, default=120)
     args = parser.parse_args()
-    target_date = args.target_date or datetime.now(ZoneInfo("Asia/Taipei")).date()
-    if not _is_taiwan_trading_day(target_date):
+    now = datetime.now(ZoneInfo("Asia/Taipei")).date()
+    target_date = args.target_date or _default_target_date(now)
+    if not _is_weekday(target_date):
         result = {
             "status": "skipped",
-            "reason": "target date is not a Taiwan trading day",
+            "reason": "target date is a weekend",
             "target_date": target_date.isoformat(),
         }
         logger.info("market-calendar skipped non-trading target date %s", target_date)

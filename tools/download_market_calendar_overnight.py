@@ -289,6 +289,34 @@ def fetch_taifex_session(start: date, end: date, commodity_id: str, prefix: str)
     return frame.drop_duplicates("trade_date", keep="first").drop(columns=["expiry", "expiry_key", "pure_month"])
 
 
+def _map_latest_taifex_session_to_target(
+    frame: pd.DataFrame,
+    prefix: str,
+    target_dates: Iterable[str] | None,
+) -> pd.DataFrame:
+    """Map Friday's session-labelled Saturday to Monday's target row.
+
+    TAIFEX labels an after-hours session by its trading-date field. The last
+    session before a Monday cash session is therefore commonly labelled
+    Saturday, even though it is the only completed overnight input for
+    Monday. Preserve that observed date in metadata while remapping only the
+    latest fetched session to the requested Taiwan target date.
+    """
+    result = frame.copy()
+    if result.empty or not target_dates:
+        return result
+    target = max(pd.to_datetime(list(target_dates), errors="coerce").dropna())
+    observed = pd.to_datetime(result["trade_date"], errors="coerce")
+    eligible = observed.notna() & (observed <= target)
+    if not eligible.any():
+        return result
+    latest_index = observed[eligible].idxmax()
+    result[prefix + "_night_observation_date"] = observed.dt.strftime("%Y-%m-%d")
+    if observed.loc[latest_index] < target:
+        result.loc[latest_index, "trade_date"] = target.strftime("%Y-%m-%d")
+    return result
+
+
 def build_overnight(start: date, end: date, target_dates: Iterable[str] | None = None) -> pd.DataFrame:
     # Cash indices use the requested spot series.  Futures
     # remain Yahoo's ES/NQ/YM overnight contracts and are kept separate.
@@ -299,6 +327,7 @@ def build_overnight(start: date, end: date, target_dates: Iterable[str] | None =
     taifex_frames = []
     for commodity, prefix in (("TX", "tx"), ("MTX", "mtx")):
         frame = fetch_taifex_session(start, end, commodity, prefix)
+        frame = _map_latest_taifex_session_to_target(frame, prefix, target_dates)
         taifex_frames.append(frame)
     alignment_dates = sorted(
         set(target_dates or [])
@@ -345,8 +374,8 @@ def build_overnight(start: date, end: date, target_dates: Iterable[str] | None =
         "us_es": {"columns": ["us_es_change"], "source": source_details.get("us_es", {}).get("source", YAHOO_CHART), "series_id": source_details.get("us_es", {}).get("series_id", "ES=F"), "unit": "percent change", "missing_reason": "Yahoo/Stooq ES continuous future has no observation for this date or was not yet published"},
         "us_nq": {"columns": ["us_nq_change"], "source": source_details.get("us_nq", {}).get("source", YAHOO_CHART), "series_id": source_details.get("us_nq", {}).get("series_id", "NQ=F"), "unit": "percent change", "missing_reason": "Yahoo/Stooq NQ continuous future has no observation for this date or was not yet published"},
         "us_ym": {"columns": ["us_ym_change"], "source": source_details.get("us_ym", {}).get("source", YAHOO_CHART), "series_id": source_details.get("us_ym", {}).get("series_id", "YM=F"), "unit": "percent change", "missing_reason": "Yahoo/Stooq YM continuous future has no observation for this date or was not yet published"},
-        "tx_night": {"columns": ["tx_night_close"], "source": TAIFEX_DAILY, "series_id": "TX", "unit": "index points", "session": "盤後", "missing_reason": "TAIFEX TX after-hours session has no row for this trading date"},
-        "mtx_night": {"columns": ["mtx_night_close"], "source": TAIFEX_DAILY, "series_id": "MTX", "unit": "index points", "session": "盤後", "missing_reason": "TAIFEX MTX after-hours session has no row for this trading date"},
+        "tx_night": {"columns": ["tx_night_close"], "source": TAIFEX_DAILY, "series_id": "TX", "unit": "index points", "session": "盤後", "observation_date_column": "tx_night_observation_date", "missing_reason": "TAIFEX TX after-hours session has no row for this trading date"},
+        "mtx_night": {"columns": ["mtx_night_close"], "source": TAIFEX_DAILY, "series_id": "MTX", "unit": "index points", "session": "盤後", "observation_date_column": "mtx_night_observation_date", "missing_reason": "TAIFEX MTX after-hours session has no row for this trading date"},
     }
     return attach_source_metadata(result, specs)
 

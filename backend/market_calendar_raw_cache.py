@@ -127,7 +127,7 @@ def _bootstrap(db, target_date: date, history_days: int, token: str):
     overnight = build_overnight(
         history_start,
         target_date,
-        target_dates=raw["trade_date"].dt.strftime("%Y-%m-%d").tolist(),
+        target_dates=raw["trade_date"].dt.strftime("%Y-%m-%d").tolist() + [target_date.isoformat()],
     )
     _upsert_raw(db, raw)
     _upsert_overnight(db, overnight)
