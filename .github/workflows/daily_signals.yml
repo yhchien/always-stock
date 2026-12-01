@@ -72,14 +72,29 @@ jobs:
         id: resolve
         env:
           INPUT_DATE: ${{ github.event.inputs.target_date }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          # workflow 預設與 backend/run_daily_signals.py 保持一致：
-          # - 台北 19:00 後：target_date = 今天
-          # - 台北 19:00 前：target_date = 昨天
-          # 手動觸發若帶 INPUT_DATE 則尊重之。
+          # 手動觸發若帶 INPUT_DATE 則尊重之。workflow_run 不能用
+          # GitHub runner 的現在時間猜日期，改以 DB 最新已完成行情為準，
+          # 避免 GitHub schedule 延遲到隔日清晨後把目標日算錯。
           if [ -n "$INPUT_DATE" ]; then
             TARGET_DATE="$INPUT_DATE"
+          elif [ "$EVENT_NAME" = "workflow_run" ]; then
+            TARGET_DATE=$(cd backend && python3 - <<'PY'
+          from sqlalchemy import func
+          from app.database import SessionLocal
+          from app.models import DailyPrice
+
+          with SessionLocal() as db:
+              latest = db.query(func.max(DailyPrice.trade_date)).scalar()
+          if latest is None:
+              raise SystemExit("daily_price has no completed trade date")
+          print(latest.isoformat())
+          PY
+            )
           else
+            # 手動未帶日期時維持原本的 19:00 分界。
             HOUR=$(date +%H)
             if [ "$HOUR" -ge 19 ]; then
               TARGET_DATE=$(date +%F)
