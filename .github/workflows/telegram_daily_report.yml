@@ -1,12 +1,9 @@
 name: Telegram Fishtail Strategy Broadcast
 
 on:
-  workflow_run:
-    # 交易策略、報酬回補與模擬持倉完成後才廣播，避免 Telegram
-    # 在 Daily Signals 尚未產生時先送出空的策略報告。
-    workflows: ["Shadow Portfolio Daily Run"]
-    types:
-      - completed
+  # 正式每日廣播已整合到 Shadow Portfolio Daily Run 的最後一步。
+  # 這個 workflow 保留給手動補送／除錯；再接 workflow_run 會超過
+  # GitHub Actions 的三層 workflow_run 連鎖限制。
   workflow_dispatch:
     inputs:
       chat_id:
@@ -22,10 +19,6 @@ jobs:
     runs-on: ubuntu-latest
     # 廣播讀取台股行事曆與兩套模擬交易策略；保留寬鬆上限供 DB 查詢與 Telegram 重試。
     timeout-minutes: 120
-
-    if: |
-      github.event_name == 'workflow_dispatch' ||
-      github.event.workflow_run.conclusion == 'success'
 
     env:
       TZ: Asia/Taipei

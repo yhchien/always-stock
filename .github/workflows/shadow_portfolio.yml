@@ -73,3 +73,27 @@ jobs:
             0|1) exit 0 ;;
             *) exit 1 ;;
           esac
+
+      # GitHub Actions only supports three workflow_run hops.  Telegram used
+      # to be a fourth hop (Margin -> Signals -> Archive -> Shadow -> Telegram)
+      # and therefore never started automatically.  Keep the broadcast in
+      # this final workflow so it runs after the strategy has been persisted.
+      - name: Broadcast Fishtail strategy to Telegram
+        if: steps.shadow.outputs.shadow_exit == '0'
+        working-directory: backend
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: ${{ secrets.OPENAI_MODEL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          set +e
+          python3 run_telegram_daily_report.py
+          TELEGRAM_EXIT=$?
+          echo "Telegram report exit code: $TELEGRAM_EXIT"
+          # 0=ok / 1=partial / 5=holiday → pass
+          # 2=all_failed / 3=config_error → fail visibly in Actions
+          case "$TELEGRAM_EXIT" in
+            0|1|5) exit 0 ;;
+            *) exit 1 ;;
+          esac
