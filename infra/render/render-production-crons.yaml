@@ -1,0 +1,62 @@
+# Render Blueprint for the production scheduler.
+#
+# Create these three Cron services in the existing Render project (or apply
+# this file as a Blueprint).  The cron jobs only dispatch GitHub workflows;
+# the existing GitHub workflow_run chain remains responsible for execution and
+# Telegram broadcasting.
+#
+# Required Render secret:
+#   GITHUB_DISPATCH_TOKEN = fine-grained GitHub token with Actions: read/write
+#   permission for yhchien/always-stock.
+
+services:
+  - type: cron
+    name: always-stock-scheduler-etl
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    schedule: "17 10 * * 1-5"
+    startCommand: python scripts/render_dispatch_workflow.py --workflow daily_etl_update.yml
+    envVars:
+      - key: GITHUB_DISPATCH_TOKEN
+        sync: false
+      - key: GITHUB_REPOSITORY
+        value: yhchien/always-stock
+      - key: GITHUB_REF
+        value: main
+      - key: TZ
+        value: Asia/Taipei
+
+  - type: cron
+    name: always-stock-scheduler-margin
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    schedule: "30 14 * * *"
+    startCommand: python scripts/render_dispatch_workflow.py --workflow margin_trade_backfill.yml
+    envVars:
+      - key: GITHUB_DISPATCH_TOKEN
+        sync: false
+      - key: GITHUB_REPOSITORY
+        value: yhchien/always-stock
+      - key: GITHUB_REF
+        value: main
+      - key: TZ
+        value: Asia/Taipei
+
+  - type: cron
+    name: always-stock-scheduler-market-calendar
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    schedule: "30 22 * * 1-5"
+    startCommand: python scripts/render_dispatch_workflow.py --workflow market_calendar_daily.yml
+    envVars:
+      - key: GITHUB_DISPATCH_TOKEN
+        sync: false
+      - key: GITHUB_REPOSITORY
+        value: yhchien/always-stock
+      - key: GITHUB_REF
+        value: main
+      - key: TZ
+        value: Asia/Taipei
