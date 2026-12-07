@@ -44,6 +44,7 @@ from tools.market_calendar_rules import (  # noqa: E402
 from app.market_calendar_ai import (  # noqa: E402
     interpret_market_calendar,
     recover_missing_market_calendar_factors,
+    score_market_calendar_ai,
 )
 
 from app.database import Base, SessionLocal, engine  # noqa: E402
@@ -385,18 +386,18 @@ def generate_daily_prediction(target_date: date, history_days: int = 120) -> Dic
     latest_row = latest_states.iloc[0]
     fallback = float(train["target_return"].mean())
     direction, expected_return, matched = predict_with_rules(latest_row, rules, fallback)
-    binary = binary_prediction_with_momentum(latest_row, expected_return)
+    baseline_binary = binary_prediction_with_momentum(latest_row, expected_return)
     overnight_model = fit_overnight_return_model(train)
     factor_model = fit_factor_return_model(train)
-    final_return = expected_return_with_factor_blend(
+    baseline_return = expected_return_with_factor_blend(
         latest_row,
         expected_return,
-        binary,
+        baseline_binary,
         overnight_model,
         factor_model,
     )
-    interval_low, interval_high = expected_return_interval(
-        train, final_return, overnight_model
+    baseline_interval_low, baseline_interval_high = expected_return_interval(
+        train, baseline_return, overnight_model
     )
     history = train["target_return"]
     explanation = {
@@ -404,7 +405,7 @@ def generate_daily_prediction(target_date: date, history_days: int = 120) -> Dic
         "overnight_return_model": overnight_model,
         "factor_return_model": factor_model,
         "factor_interpretation": interpret_factor_changes(latest_row),
-        "final_predicted_return": _json_number(final_return),
+        "final_predicted_return": _json_number(baseline_return),
         "matched_rules": [format_rule(rule) for rule in matched],
         "history_count": int(len(history)),
         "q25": _json_number(history.quantile(0.25)),
@@ -415,10 +416,10 @@ def generate_daily_prediction(target_date: date, history_days: int = 120) -> Dic
         "as_of_date": signal_date.date().isoformat(),
         "target_date": target_date.isoformat(),
         "baseline_prediction": {
-            "predicted_binary": binary or "偏跌",
-            "predicted_return": _json_number(final_return),
-            "predicted_return_low": _json_number(interval_low),
-            "predicted_return_high": _json_number(interval_high),
+            "predicted_binary": baseline_binary or "偏跌",
+            "predicted_return": _json_number(baseline_return),
+            "predicted_return_low": _json_number(baseline_interval_low),
+            "predicted_return_high": _json_number(baseline_interval_high),
         },
         "rule_expected_return": _json_number(expected_return),
         "matched_rules": [format_rule(rule) for rule in matched],
@@ -434,7 +435,30 @@ def generate_daily_prediction(target_date: date, history_days: int = 120) -> Dic
         },
     }
     ai_interpretation = interpret_market_calendar(ai_payload)
+    ai_overlay = score_market_calendar_ai(
+        ai_interpretation,
+        baseline_binary=baseline_binary or "偏跌",
+        rule_expected_return=expected_return,
+        factor_values=latest_row.to_dict(),
+    )
+    binary = ai_overlay["adjusted_binary"]
+    final_return = expected_return_with_factor_blend(
+        latest_row,
+        expected_return,
+        binary,
+        overnight_model,
+        factor_model,
+    )
+    interval_low, interval_high = expected_return_interval(
+        train, final_return, overnight_model
+    )
     explanation["ai_interpretation"] = ai_interpretation
+    explanation["ai_overlay"] = ai_overlay
+    explanation["baseline_binary"] = baseline_binary
+    explanation["baseline_return"] = _json_number(baseline_return)
+    explanation["baseline_return_low"] = _json_number(baseline_interval_low)
+    explanation["baseline_return_high"] = _json_number(baseline_interval_high)
+    explanation["final_predicted_return"] = _json_number(final_return)
 
     db = SessionLocal()
     try:
@@ -462,7 +486,7 @@ def generate_daily_prediction(target_date: date, history_days: int = 120) -> Dic
             record.actual_binary,
             record.actual_return,
         )
-        record.model_version = "market-calendar-v3-blend"
+        record.model_version = "market-calendar-v4-ai-overlay"
         record.generated_at = datetime.utcnow()
         record.updated_at = datetime.utcnow()
         db.commit()
