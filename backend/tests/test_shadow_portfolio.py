@@ -615,59 +615,49 @@ def test_pending_order_resolves_weekend_to_next_trading_day(db):
     assert order.scheduled_execution_date == monday
 
 
-def test_rebound_guard_defers_panic_stop_on_execution_day(db):
-    """A sharp signal-day sell is held when the next completed close rebounds.
-
-    The guard must create the execution-day HOLD before the daily strategy
-    pass, otherwise the normal stop logic would immediately recreate the same
-    SELL order on that date.
-    """
-    version = sp.STRATEGY_VERSION_MARKET_OVERLAY_REBOUND_202612
-    signal_date = date(2026, 8, 7)
-    execution_date = date(2026, 8, 10)
-    _seed_price(db, "1101", date(2026, 8, 6), open_=100.0, high=101.0, low=99.0, close=100.0)
-    _seed_price(db, "1101", signal_date, open_=99.0, high=101.0, low=90.0, close=93.0)
-    _seed_price(db, "1101", execution_date, open_=94.0, high=98.0, low=93.0, close=95.0)
-    db.add(ShadowVirtualPortfolio(strategy_version=version, cash=500000.0))
-    db.commit()
-    position = ShadowVirtualPosition(
-        strategy_version=version, stock_id="1101", stock_name="台泥", first_seen_date=signal_date,
+def test_extended_breakout_entry_guard_uses_signal_day_only():
+    """A limit-up-like breakout is skipped before its next-session BUY is queued."""
+    row = _row(
+        close_price=134.0,
+        prev_close_price=122.0,
+        high_price=134.0,
+        low_price=132.0,
     )
-    db.add(position)
-    db.commit()
-    db.add(
-        ShadowPositionLot(
-            position_id=position.id, entry_type="CONTINUATION_STARTER",
-            entry_signal_date=signal_date, entry_execution_date=signal_date,
-            entry_price=100.0, shares=1000.0, allocation=100000.0,
-        )
-    )
-    order = ShadowStrategyOrder(
-        strategy_version=version, stock_id="1101", stock_name="台泥",
-        action=sp.ACTION_SELL, signal_date=signal_date,
-        scheduled_execution_date=execution_date, status=sp.ORDER_STATUS_PENDING,
-        units=1, reason=sp.EXIT_REASON_CONTINUATION_CONFIRMED_STOP,
-        signal_snapshot={"momentum_score": 75.0, "p4_decision": "CAUTION"},
-    )
-    db.add(order)
-    db.commit()
+    assert sp.entry_risk_guard_reason(
+        row, sp.ENTRY_TYPE_CONTINUATION_BREAKOUT_SURGE, sp.DUAL_ENGINE_PARAMS
+    ) == sp.SKIP_REASON_EXTENDED_BREAKOUT_GAP_RISK
 
-    result = sp.execute_pending_strategy_orders(db, target_date=execution_date, strategy_version=version)
-    db.commit()
+    # A wider-range breakout has an intraday base and is not rejected by this
+    # specific gap-risk guard, even with the same close-to-close gain.
+    wider_range = _row(
+        close_price=134.0,
+        prev_close_price=122.0,
+        high_price=136.0,
+        low_price=128.0,
+    )
+    assert sp.entry_risk_guard_reason(
+        wider_range, sp.ENTRY_TYPE_CONTINUATION_BREAKOUT_SURGE, sp.DUAL_ENGINE_PARAMS
+    ) is None
 
-    assert result["deferred_rebound"] == 1
-    assert order.status == "CANCELLED"
-    assert db.query(ShadowVirtualPosition).filter(
-        ShadowVirtualPosition.strategy_version == version,
-        ShadowVirtualPosition.stock_id == "1101",
-    ).first() is not None
-    decision = db.query(ShadowStrategyDailyDecision).filter(
-        ShadowStrategyDailyDecision.strategy_version == version,
-        ShadowStrategyDailyDecision.trade_date == execution_date,
-        ShadowStrategyDailyDecision.stock_id == "1101",
-    ).one()
-    assert decision.action == sp.ACTION_HOLD
-    assert decision.action_reason == "REBOUND_CONFIRMATION_DEFERRED"
+    # Non-breakout entries are not affected by the guard.
+    assert sp.entry_risk_guard_reason(
+        row, sp.ENTRY_TYPE_CONTINUATION_EARLY_REACCEL, sp.DUAL_ENGINE_PARAMS
+    ) is None
+
+
+def test_risk_stop_recovery_protection_keeps_emergency_floor_hard():
+    recovery_candle = _row(
+        open_price=43.4,
+        high_price=48.4,
+        low_price=43.35,
+        close_price=47.25,
+    )
+    assert sp.risk_stop_recovery_protected(
+        recovery_candle, -11.93, sp.DUAL_ENGINE_PARAMS
+    ) is True
+    assert sp.risk_stop_recovery_protected(
+        recovery_candle, -12.01, sp.DUAL_ENGINE_PARAMS
+    ) is False
 
 
 def test_execute_pending_orders_sells_before_buys_same_day(db):

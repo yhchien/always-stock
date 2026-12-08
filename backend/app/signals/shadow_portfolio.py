@@ -455,8 +455,6 @@ STRATEGY_VERSION_FORWARD_V1 = "FORWARD_V1_202609"
 STRATEGY_VERSION_PROFIT_PROTECTION_202610 = "PROFIT_PROTECTION_202610"
 STRATEGY_VERSION_MARKET_POLICY_202611 = "V1_MARKET_POLICY_202611"
 STRATEGY_VERSION_MARKET_OVERLAY_202611 = "V1_MARKET_OVERLAY_202611"
-STRATEGY_VERSION_MARKET_OVERLAY_REBOUND_202612 = "V1_MARKET_OVERLAY_REBOUND_202612"
-STRATEGY_VERSION_DUAL_ENGINE_REBOUND_202612 = "V1_DUAL_ENGINE_REBOUND_202612"
 
 # ---------------------------------------------------------------------------
 # 多策略版本參數登記表 —— 2026-09 新增（Clean Baselines + FORWARD_V1_202609）。
@@ -565,6 +563,27 @@ DUAL_ENGINE_PARAMS: Dict[str, Any] = {
         "report_profile_stop_pct": -12.0,
         "report_profile_trailing_activate_pct": 10.0,
         "report_profile_trailing_drawdown_pct": 12.0,
+    },
+    # A breakout that closes near the daily limit after a large one-day move
+    # has no intraday base for the next-session entry.  Treat it as a
+    # high-level chase and wait for a new, point-in-time setup instead of
+    # buying the next session's high.  All inputs are known on signal day T.
+    "continuation_entry_risk_guard": {
+        "enabled": True,
+        "entry_types": ("CONTINUATION_BREAKOUT_SURGE",),
+        "signal_day_gain_min_pct": 9.0,
+        "signal_day_close_location_min_pct": 95.0,
+        "signal_day_range_max_pct": 3.0,
+    },
+    # A stop between -8% and -12% can be a recovery candle rather than a
+    # continuing breakdown.  Keep the -12% emergency floor hard; only defer
+    # the ordinary stop when T closes green from its open and in the upper
+    # part of its range.  This is still a T-day decision for T+1 execution.
+    "risk_stop_recovery_protection": {
+        "enabled": True,
+        "emergency_stop_floor_pct": -12.0,
+        "min_close_vs_open_pct": 0.0,
+        "min_close_location_pct": 60.0,
     },
     # D2 Early Confirmation：只看魚尾 episode 的價格/動能路徑，不看同日 HIGH 成交後
     # 的 actual P&L。
@@ -730,37 +749,6 @@ MARKET_OVERLAY_PARAMS["market_policy"] = {
     "defensive_pullback_min_momentum": 88.0,
 }
 
-# 2026-12：急跌反轉保護的隔離回放版本。風險型出場仍先產生 T+1 pending
-# SELL，但若 T 日是急跌／高振幅，且 T+1 收盤已經收復 T 日收盤，代表原本的
-# stop 可能只是高檔震盪中的假跌破；取消該筆 pending SELL，並在 T+1 記錄 HOLD。
-# 只使用 T+1 當天已完成的 OHLC，不看 T+2 或任何未來報酬。
-MARKET_OVERLAY_REBOUND_PARAMS: Dict[str, Any] = copy.deepcopy(MARKET_OVERLAY_PARAMS)
-MARKET_OVERLAY_REBOUND_PARAMS["pending_exit_reversal_guard"] = {
-    "enabled": True,
-    "eligible_exit_reasons": (
-        "CONTINUATION_STARTER_FAST_FAIL",
-        "CONTINUATION_CONFIRMED_STOP",
-        "PULLBACK_REAL_STOP",
-        "REAL_POSITION_STOP_LOSS",
-    ),
-    "signal_day_close_drop_pct": -6.0,
-    "signal_day_range_pct": 8.0,
-    "execution_day_rebound_pct": 0.0,
-}
-DUAL_ENGINE_REBOUND_PARAMS: Dict[str, Any] = copy.deepcopy(DUAL_ENGINE_PARAMS)
-DUAL_ENGINE_REBOUND_PARAMS["pending_exit_reversal_guard"] = copy.deepcopy(
-    MARKET_OVERLAY_REBOUND_PARAMS["pending_exit_reversal_guard"]
-)
-
-# The paired replay showed that this rule is non-regressive for the market
-# overlay and improves the Dual-Engine history.  Keep the isolated versions
-# above for auditability, and enable the same validated rule on the two
-# strategies that are currently running against this portfolio.
-for _active_params in (DUAL_ENGINE_PARAMS, MARKET_OVERLAY_PARAMS):
-    _active_params["pending_exit_reversal_guard"] = copy.deepcopy(
-        MARKET_OVERLAY_REBOUND_PARAMS["pending_exit_reversal_guard"]
-    )
-
 STRATEGY_PARAMS_BY_VERSION: Dict[str, Dict[str, Any]] = {
     # The validated profit-protection rules are now the active production
     # behavior under the stable v1_frozen identifier.
@@ -772,8 +760,6 @@ STRATEGY_PARAMS_BY_VERSION: Dict[str, Dict[str, Any]] = {
     STRATEGY_VERSION_PROFIT_PROTECTION_202610: PROFIT_PROTECTION_PARAMS,
     STRATEGY_VERSION_MARKET_POLICY_202611: MARKET_POLICY_PARAMS,
     STRATEGY_VERSION_MARKET_OVERLAY_202611: MARKET_OVERLAY_PARAMS,
-    STRATEGY_VERSION_MARKET_OVERLAY_REBOUND_202612: MARKET_OVERLAY_REBOUND_PARAMS,
-    STRATEGY_VERSION_DUAL_ENGINE_REBOUND_202612: DUAL_ENGINE_REBOUND_PARAMS,
     STRATEGY_VERSION_CLEAN_FIXED_TP: {
         **V1_STRATEGY_PARAMS,
         "take_profit_basis": "actual_position",
@@ -973,6 +959,7 @@ EXIT_REASON_PROFIT_PROTECTION_EXIT = "PROFIT_PROTECTION_EXIT"
 EXIT_REASON_PROFIT_PROTECTION_ROTATION = "PROFIT_PROTECTION_ROTATION"
 EXIT_REASON_PULLBACK_RECOVERY_FAILED = "PULLBACK_RECOVERY_FAILED"
 EXIT_REASON_PULLBACK_REAL_STOP = "PULLBACK_REAL_STOP"
+SKIP_REASON_EXTENDED_BREAKOUT_GAP_RISK = "EXTENDED_BREAKOUT_GAP_RISK"
 
 
 # ---------------------------------------------------------------------------
@@ -1001,8 +988,11 @@ class EvidenceRow:
     # `close_price`／`low_price`：target_date 當天的原始收盤/最低價（T 日已完成資料，
     # 不是 T+1），純粹為了讓 D3 Confirmation 需要的「current_close > day2_close」
     # 這類原始價格比較不用另外查詢。
+    open_price: Optional[float] = None
+    high_price: Optional[float] = None
     close_price: Optional[float] = None
     low_price: Optional[float] = None
+    prev_close_price: Optional[float] = None
     # `first_seen_close`：這個 episode（stock_id + first_seen_date）錨點——
     # `first_seen_date` 當天的收盤價，永遠是 T 日已知資料，不存在 lookahead。
     first_seen_close: Optional[float] = None
@@ -1116,6 +1106,74 @@ def generate_entry_signal(row: EvidenceRow, params: dict) -> Optional[EntrySigna
         return None
     best_type = max(candidates, key=lambda t: compute_entry_score(row, t))
     return EntrySignal(row=row, entry_type=best_type, entry_score=compute_entry_score(row, best_type))
+
+
+def entry_risk_guard_reason(row: EvidenceRow, entry_type: str, params: dict) -> Optional[str]:
+    """Reject a limit-up-like breakout chase using signal-day data only.
+
+    A next-session BUY is already committed once this function returns.  The
+    guard therefore runs on T, before the order is queued for T+1, and never
+    reads T+1 or any later price.  It targets the specific failure mode where
+    a breakout closes at the daily high after a roughly limit-up move, leaving
+    no intraday base before the next-session entry.
+    """
+    cfg = params.get("continuation_entry_risk_guard") or {}
+    if not cfg.get("enabled") or entry_type not in set(cfg.get("entry_types", ())):
+        return None
+    if row.close_price in (None, 0) or row.prev_close_price in (None, 0):
+        return None
+    if row.high_price in (None, 0) or row.low_price is None:
+        return None
+    day_gain_pct = (float(row.close_price) / float(row.prev_close_price) - 1.0) * 100.0
+    day_range_pct = (
+        (float(row.high_price) - float(row.low_price)) / float(row.high_price)
+    ) * 100.0
+    span = float(row.high_price) - float(row.low_price)
+    close_location_pct = (
+        ((float(row.close_price) - float(row.low_price)) / span) * 100.0
+        if span > 0
+        else 100.0
+    )
+    if (
+        day_gain_pct >= float(cfg.get("signal_day_gain_min_pct", 9.0))
+        and day_range_pct <= float(cfg.get("signal_day_range_max_pct", 3.0))
+        and close_location_pct >= float(cfg.get("signal_day_close_location_min_pct", 95.0))
+    ):
+        return SKIP_REASON_EXTENDED_BREAKOUT_GAP_RISK
+    return None
+
+
+def risk_stop_recovery_protected(
+    row: EvidenceRow,
+    actual_position_return: Optional[float],
+    params: dict,
+) -> bool:
+    """Return whether an ordinary risk stop should wait through a recovery candle.
+
+    The emergency floor remains hard.  This is intentionally a same-signal-day
+    test only: it uses the completed T candle and the position return known at
+    T close, never the execution day's price or outcome.
+    """
+    cfg = params.get("risk_stop_recovery_protection") or {}
+    if not cfg.get("enabled") or actual_position_return is None:
+        return False
+    if actual_position_return <= float(cfg.get("emergency_stop_floor_pct", -12.0)):
+        return False
+    if row.open_price in (None, 0) or row.close_price is None:
+        return False
+    if row.high_price in (None, 0) or row.low_price is None:
+        return False
+    span = float(row.high_price) - float(row.low_price)
+    close_location_pct = (
+        ((float(row.close_price) - float(row.low_price)) / span) * 100.0
+        if span > 0
+        else 100.0
+    )
+    close_vs_open_pct = (float(row.close_price) / float(row.open_price) - 1.0) * 100.0
+    return (
+        close_vs_open_pct >= float(cfg.get("min_close_vs_open_pct", 0.0))
+        and close_location_pct >= float(cfg.get("min_close_location_pct", 60.0))
+    )
 
 
 def generate_exit_signal(
@@ -2102,12 +2160,30 @@ def build_daily_evidence(
     # Metrics——跟上面的 `mark_to_market_return_pct` 完全獨立，不影響既有計算，
     # 純粹是新增欄位（其他 strategy_version 的邏輯不會讀這幾個新欄位，零影響）。
     today_price_row = (
-        db.query(DailyPrice.close_price, DailyPrice.low_price)
+        db.query(
+            DailyPrice.open_price,
+            DailyPrice.high_price,
+            DailyPrice.close_price,
+            DailyPrice.low_price,
+        )
         .filter(DailyPrice.stock_id == stock_id, DailyPrice.trade_date == target_date)
         .first()
     )
-    close_price = float(today_price_row[0]) if today_price_row is not None and today_price_row[0] is not None else None
-    low_price = float(today_price_row[1]) if today_price_row is not None and today_price_row[1] is not None else None
+    open_price = float(today_price_row[0]) if today_price_row is not None and today_price_row[0] is not None else None
+    high_price = float(today_price_row[1]) if today_price_row is not None and today_price_row[1] is not None else None
+    close_price = float(today_price_row[2]) if today_price_row is not None and today_price_row[2] is not None else None
+    low_price = float(today_price_row[3]) if today_price_row is not None and today_price_row[3] is not None else None
+    prev_close_price_row = (
+        db.query(DailyPrice.close_price)
+        .filter(DailyPrice.stock_id == stock_id, DailyPrice.trade_date < target_date)
+        .order_by(DailyPrice.trade_date.desc())
+        .first()
+    )
+    prev_close_price = (
+        float(prev_close_price_row[0])
+        if prev_close_price_row is not None and prev_close_price_row[0] is not None
+        else None
+    )
 
     corporate_action_suspect = _episode_has_corporate_action_suspect(
         db, stock_id=stock_id, first_seen_date=first_seen_date, as_of=target_date
@@ -2136,8 +2212,11 @@ def build_daily_evidence(
         is_official_exit_signal_day=is_official_exit_signal_day,
         p3_recommendation_rank=p3_recommendation_rank,
         p3_strength_tier=p3_strength_tier(p3_recommendation_rank),
+        open_price=open_price,
+        high_price=high_price,
         close_price=close_price,
         low_price=low_price,
+        prev_close_price=prev_close_price,
         first_seen_close=first_seen_close,
         episode_price_return_pct=episode_price_return_pct,
         episode_low_return_pct=episode_low_return_pct,
@@ -2848,87 +2927,6 @@ def _market_policy_order_is_exception(
     )
 
 
-def _pending_exit_reversal_guard_triggered(
-    db: Session,
-    *,
-    order: ShadowStrategyOrder,
-    target_date: date,
-    guard_cfg: dict,
-) -> bool:
-    """Return whether a queued risk exit is invalidated by a next-day rebound.
-
-    The guard is intentionally evaluated at the execution boundary.  It does
-    not rescue a queued P4/official/period-end/profit-protection exit, and it
-    requires both a sufficiently abnormal signal day and a completed rebound
-    close on the execution day.  Missing prices mean "keep the SELL pending".
-    """
-    if not guard_cfg.get("enabled"):
-        return False
-    if order.reason not in set(guard_cfg.get("eligible_exit_reasons", ())):
-        return False
-    if order.signal_date >= target_date:
-        return False
-
-    signal_row = (
-        db.query(DailyPrice)
-        .filter(
-            DailyPrice.stock_id == order.stock_id,
-            DailyPrice.trade_date == order.signal_date,
-        )
-        .first()
-    )
-    execution_row = (
-        db.query(DailyPrice)
-        .filter(
-            DailyPrice.stock_id == order.stock_id,
-            DailyPrice.trade_date == target_date,
-        )
-        .first()
-    )
-    if signal_row is None or execution_row is None:
-        return False
-    if signal_row.close_price is None or execution_row.close_price is None:
-        return False
-
-    previous_signal_row = (
-        db.query(DailyPrice)
-        .filter(
-            DailyPrice.stock_id == order.stock_id,
-            DailyPrice.trade_date < order.signal_date,
-        )
-        .order_by(DailyPrice.trade_date.desc())
-        .first()
-    )
-    close_drop_pct = None
-    if previous_signal_row is not None and previous_signal_row.close_price not in (None, 0):
-        close_drop_pct = (
-            float(signal_row.close_price) / float(previous_signal_row.close_price) - 1.0
-        ) * 100.0
-
-    range_pct = None
-    if signal_row.high_price not in (None, 0) and signal_row.low_price is not None:
-        range_pct = (
-            (float(signal_row.high_price) - float(signal_row.low_price))
-            / float(signal_row.high_price)
-        ) * 100.0
-
-    panic_by_close = (
-        close_drop_pct is not None
-        and close_drop_pct <= float(guard_cfg.get("signal_day_close_drop_pct", -6.0))
-    )
-    panic_by_range = (
-        range_pct is not None
-        and range_pct >= float(guard_cfg.get("signal_day_range_pct", 8.0))
-    )
-    if not (panic_by_close or panic_by_range):
-        return False
-
-    rebound_pct = (
-        float(execution_row.close_price) / float(signal_row.close_price) - 1.0
-    ) * 100.0
-    return rebound_pct > float(guard_cfg.get("execution_day_rebound_pct", 0.0))
-
-
 def execute_pending_strategy_orders(
     db: Session, *, target_date: date, strategy_version: str = STRATEGY_VERSION
 ) -> Dict[str, int]:
@@ -2941,7 +2939,6 @@ def execute_pending_strategy_orders(
     這裡先前都拿 v1 的資金額度執行，任何非 v1 策略會被靜默套用錯誤的單位金額）。
     """
     params = STRATEGY_PARAMS_BY_VERSION[strategy_version]
-    reversal_guard_cfg = params.get("pending_exit_reversal_guard") or {}
     portfolio = _get_or_create_portfolio(db, strategy_version)
     policy = resolve_market_trade_policy(db, target_date=target_date, strategy_version=strategy_version)
     if policy["state"] in set((params.get("market_policy") or {}).get("strict_states", ())):
@@ -2980,68 +2977,6 @@ def execute_pending_strategy_orders(
 
     for order in orders:
         if order.action == ACTION_SELL:
-            if _pending_exit_reversal_guard_triggered(
-                db,
-                order=order,
-                target_date=target_date,
-                guard_cfg=reversal_guard_cfg,
-            ):
-                position = (
-                    db.query(ShadowVirtualPosition)
-                    .filter(
-                        ShadowVirtualPosition.strategy_version == strategy_version,
-                        ShadowVirtualPosition.stock_id == order.stock_id,
-                    )
-                    .first()
-                )
-                actual_return = None
-                position_units = 0
-                if position is not None:
-                    position_units = _position_units(db, position.id)
-                    avg_entry = _position_average_entry_price(db, position.id)
-                    close_row = (
-                        db.query(DailyPrice.close_price)
-                        .filter(
-                            DailyPrice.stock_id == order.stock_id,
-                            DailyPrice.trade_date == target_date,
-                        )
-                        .first()
-                    )
-                    if avg_entry not in (None, 0) and close_row is not None and close_row[0] is not None:
-                        actual_return = (float(close_row[0]) / float(avg_entry) - 1.0) * 100.0
-
-                order.status = "CANCELLED"
-                order.reason = f"{order.reason};REBOUND_CONFIRMATION_DEFERRED"
-                snapshot = order.signal_snapshot or {}
-                existing_decision = (
-                    db.query(ShadowStrategyDailyDecision)
-                    .filter(
-                        ShadowStrategyDailyDecision.strategy_version == strategy_version,
-                        ShadowStrategyDailyDecision.trade_date == target_date,
-                        ShadowStrategyDailyDecision.stock_id == order.stock_id,
-                    )
-                    .first()
-                )
-                if existing_decision is None:
-                    db.add(
-                        ShadowStrategyDailyDecision(
-                            strategy_version=strategy_version,
-                            trade_date=target_date,
-                            stock_id=order.stock_id,
-                            stock_name=order.stock_name,
-                            action=ACTION_HOLD,
-                            action_reason="REBOUND_CONFIRMATION_DEFERRED",
-                            p3_selected_today=snapshot.get("p3_selected_today", False),
-                            hit_count=snapshot.get("hit_count_so_far"),
-                            momentum_score=snapshot.get("momentum_score"),
-                            mark_to_market_return_pct=snapshot.get("mark_to_market_return_pct"),
-                            p4_decision=snapshot.get("p4_decision"),
-                            position_units=position_units,
-                            actual_position_return=actual_return,
-                        )
-                    )
-                executed["deferred_rebound"] = executed.get("deferred_rebound", 0) + 1
-                continue
             price_row = (
                 db.query(DailyPrice.low_price)
                 .filter(DailyPrice.stock_id == order.stock_id, DailyPrice.trade_date == target_date)
@@ -4054,6 +3989,7 @@ def _run_v1_dual_engine_daily_strategy(
             if (
                 actual_position_return is not None
                 and actual_position_return <= confirmed_stop_pct
+                and not risk_stop_recovery_protected(evidence, actual_position_return, params)
             ):
                 decided_exits[stock_id] = ExitSignal(reason=EXIT_REASON_CONTINUATION_CONFIRMED_STOP, row=evidence)
                 continue
@@ -4086,7 +4022,11 @@ def _run_v1_dual_engine_daily_strategy(
 
         elif engine == ENGINE_PULLBACK_RECOVERY:
             # PART 38：Real Stop（-8%）最優先
-            if actual_position_return is not None and actual_position_return <= params["pullback_real_stop_pct"]:
+            if (
+                actual_position_return is not None
+                and actual_position_return <= params["pullback_real_stop_pct"]
+                and not risk_stop_recovery_protected(evidence, actual_position_return, params)
+            ):
                 decided_exits[stock_id] = ExitSignal(reason=EXIT_REASON_PULLBACK_REAL_STOP, row=evidence)
                 continue
             # PART 39：P4 STOP
@@ -4228,16 +4168,20 @@ def _run_v1_dual_engine_daily_strategy(
             # for D2 HIGH; no D2 price is consulted for Starter eligibility.
             if evaluate_continuation_starter(evidence, starter_cfg):
                 if _market_policy_allows_entry(evidence, continuation=True):
-                    continuation_candidates.append(
-                        EntrySignal(
-                            row=evidence,
-                            entry_type=_profile_entry_type(
-                                evidence.continuation_evidence,
-                                enabled=bool(starter_cfg.get("report_profile_gate")),
-                            ),
-                            entry_score=0.0,
-                        )
+                    entry_type = _profile_entry_type(
+                        evidence.continuation_evidence,
+                        enabled=bool(starter_cfg.get("report_profile_gate")),
                     )
+                    risk_reason = entry_risk_guard_reason(evidence, entry_type, params)
+                    if risk_reason is None:
+                        continuation_candidates.append(
+                            EntrySignal(row=evidence, entry_type=entry_type, entry_score=0.0)
+                        )
+                    else:
+                        # The signal is intentionally consumed as a point-in-
+                        # time NO-ENTRY decision; do not reinterpret it as a
+                        # Pullback candidate on the same date.
+                        continuation_skip_reason_by_stock[stock_id] = risk_reason
                     matched_continuation = True
                 else:
                     market_policy_blocked_stock_ids.add(stock_id)
@@ -4854,6 +4798,9 @@ def _run_v1_dual_engine_daily_strategy(
         elif stock_id in pullback_watch_today:
             action = ACTION_PULLBACK_WATCH
             reason = "符合 PULLBACK_WATCH 條件（尚未回穩確認，不進場）"
+        elif continuation_skip_reason_by_stock.get(stock_id) == SKIP_REASON_EXTENDED_BREAKOUT_GAP_RISK:
+            action = ACTION_WATCH
+            reason = "高檔突破追價風險：訊號日接近漲停且收盤貼近最高，不安排隔日進場"
         else:
             action = ACTION_WATCH
             reason = "未持有，今日未觸發進場條件"
@@ -4910,8 +4857,6 @@ def run_daily_trading_strategy(
         STRATEGY_VERSION_PROFIT_PROTECTION_202610,
         STRATEGY_VERSION_MARKET_POLICY_202611,
         STRATEGY_VERSION_MARKET_OVERLAY_202611,
-        STRATEGY_VERSION_MARKET_OVERLAY_REBOUND_202612,
-        STRATEGY_VERSION_DUAL_ENGINE_REBOUND_202612,
     }:
         return _run_v1_dual_engine_daily_strategy(db, target_date=target_date, strategy_version=strategy_version)
 
