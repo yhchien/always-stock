@@ -20,21 +20,23 @@ const STRATEGY_VERSION_STORAGE_KEY = "always-stock:shadow-portfolio:strategy-ver
 
 const STRATEGY_META: Record<
   ShadowStrategyVersion,
-  { label: string; badge: string; description: string }
+  { label: string; badge: string; description: string; guardLabel: string }
 > = {
   v1_frozen: {
     label: "v1（Dual-Engine／雙引擎）",
-    badge: "BEFORE（原策略）",
+    badge: "ACTIVE（已修正）",
     description:
       "2026-09-07 起的新週期：用 Continuation、Pullback 等標籤分類股票，" +
       "最多同時持有 6 檔，每檔固定以 100,000 元獨立計算損益；新增獲利保護停利與轉弱換股。",
+    guardLabel: "已啟用急跌反彈保護：急跌後隔日收盤反彈時，延後風險型賣出並重新評估。",
   },
   V1_MARKET_OVERLAY_202611: {
     label: "202611（市場風險分層）",
-    badge: "AFTER（新策略）",
+    badge: "ACTIVE（已修正）",
     description:
       "在 Dual-Engine 外加大盤風險分層：正常盤照常選股，警戒／防守盤收緊，" +
       "Risk-off 只保留高品質抗跌突破，並保留過去三個循環的歷史回放。",
+    guardLabel: "已啟用急跌反彈保護：急跌後隔日收盤反彈時，延後風險型賣出並重新評估。",
   },
 }
 
@@ -75,6 +77,7 @@ const EXIT_REASON_LABELS: Record<string, string> = {
   CONTINUATION_CONFIRMED_STOP: "CONTINUATION_CONFIRMED_STOP（確認後停損 -8%）",
   CONTINUATION_TRAILING_EXIT: "CONTINUATION_TRAILING_EXIT（從高點回吐出場）",
   CONTINUATION_ROTATION: "CONTINUATION_ROTATION（延續引擎輪動換股）",
+  REBOUND_CONFIRMATION_DEFERRED: "REBOUND_CONFIRMATION_DEFERRED（急跌反彈，延後賣出）",
   PROFIT_PROTECTION_EXIT: "PROFIT_PROTECTION_EXIT（獲利保護停利）",
   PROFIT_PROTECTION_ROTATION: "PROFIT_PROTECTION_ROTATION（獲利轉弱換股）",
   PULLBACK_REAL_STOP: "PULLBACK_REAL_STOP（拉回部位實際停損 -8%）",
@@ -489,6 +492,9 @@ export default function ShadowPortfolioPage() {
           ))}
         </div>
         <p className="mt-2 max-w-3xl text-xs leading-5 text-slate-500">{STRATEGY_META[strategyVersion].description}</p>
+        <p className="mt-2 inline-flex rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-200">
+          {STRATEGY_META[strategyVersion].guardLabel}
+        </p>
 
         <section className="mt-4 rounded-lg border border-slate-800 bg-slate-900/40">
           <button

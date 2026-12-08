@@ -455,6 +455,8 @@ STRATEGY_VERSION_FORWARD_V1 = "FORWARD_V1_202609"
 STRATEGY_VERSION_PROFIT_PROTECTION_202610 = "PROFIT_PROTECTION_202610"
 STRATEGY_VERSION_MARKET_POLICY_202611 = "V1_MARKET_POLICY_202611"
 STRATEGY_VERSION_MARKET_OVERLAY_202611 = "V1_MARKET_OVERLAY_202611"
+STRATEGY_VERSION_MARKET_OVERLAY_REBOUND_202612 = "V1_MARKET_OVERLAY_REBOUND_202612"
+STRATEGY_VERSION_DUAL_ENGINE_REBOUND_202612 = "V1_DUAL_ENGINE_REBOUND_202612"
 
 # ---------------------------------------------------------------------------
 # 多策略版本參數登記表 —— 2026-09 新增（Clean Baselines + FORWARD_V1_202609）。
@@ -728,6 +730,37 @@ MARKET_OVERLAY_PARAMS["market_policy"] = {
     "defensive_pullback_min_momentum": 88.0,
 }
 
+# 2026-12：急跌反轉保護的隔離回放版本。風險型出場仍先產生 T+1 pending
+# SELL，但若 T 日是急跌／高振幅，且 T+1 收盤已經收復 T 日收盤，代表原本的
+# stop 可能只是高檔震盪中的假跌破；取消該筆 pending SELL，並在 T+1 記錄 HOLD。
+# 只使用 T+1 當天已完成的 OHLC，不看 T+2 或任何未來報酬。
+MARKET_OVERLAY_REBOUND_PARAMS: Dict[str, Any] = copy.deepcopy(MARKET_OVERLAY_PARAMS)
+MARKET_OVERLAY_REBOUND_PARAMS["pending_exit_reversal_guard"] = {
+    "enabled": True,
+    "eligible_exit_reasons": (
+        "CONTINUATION_STARTER_FAST_FAIL",
+        "CONTINUATION_CONFIRMED_STOP",
+        "PULLBACK_REAL_STOP",
+        "REAL_POSITION_STOP_LOSS",
+    ),
+    "signal_day_close_drop_pct": -6.0,
+    "signal_day_range_pct": 8.0,
+    "execution_day_rebound_pct": 0.0,
+}
+DUAL_ENGINE_REBOUND_PARAMS: Dict[str, Any] = copy.deepcopy(DUAL_ENGINE_PARAMS)
+DUAL_ENGINE_REBOUND_PARAMS["pending_exit_reversal_guard"] = copy.deepcopy(
+    MARKET_OVERLAY_REBOUND_PARAMS["pending_exit_reversal_guard"]
+)
+
+# The paired replay showed that this rule is non-regressive for the market
+# overlay and improves the Dual-Engine history.  Keep the isolated versions
+# above for auditability, and enable the same validated rule on the two
+# strategies that are currently running against this portfolio.
+for _active_params in (DUAL_ENGINE_PARAMS, MARKET_OVERLAY_PARAMS):
+    _active_params["pending_exit_reversal_guard"] = copy.deepcopy(
+        MARKET_OVERLAY_REBOUND_PARAMS["pending_exit_reversal_guard"]
+    )
+
 STRATEGY_PARAMS_BY_VERSION: Dict[str, Dict[str, Any]] = {
     # The validated profit-protection rules are now the active production
     # behavior under the stable v1_frozen identifier.
@@ -739,6 +772,8 @@ STRATEGY_PARAMS_BY_VERSION: Dict[str, Dict[str, Any]] = {
     STRATEGY_VERSION_PROFIT_PROTECTION_202610: PROFIT_PROTECTION_PARAMS,
     STRATEGY_VERSION_MARKET_POLICY_202611: MARKET_POLICY_PARAMS,
     STRATEGY_VERSION_MARKET_OVERLAY_202611: MARKET_OVERLAY_PARAMS,
+    STRATEGY_VERSION_MARKET_OVERLAY_REBOUND_202612: MARKET_OVERLAY_REBOUND_PARAMS,
+    STRATEGY_VERSION_DUAL_ENGINE_REBOUND_202612: DUAL_ENGINE_REBOUND_PARAMS,
     STRATEGY_VERSION_CLEAN_FIXED_TP: {
         **V1_STRATEGY_PARAMS,
         "take_profit_basis": "actual_position",
@@ -2813,6 +2848,87 @@ def _market_policy_order_is_exception(
     )
 
 
+def _pending_exit_reversal_guard_triggered(
+    db: Session,
+    *,
+    order: ShadowStrategyOrder,
+    target_date: date,
+    guard_cfg: dict,
+) -> bool:
+    """Return whether a queued risk exit is invalidated by a next-day rebound.
+
+    The guard is intentionally evaluated at the execution boundary.  It does
+    not rescue a queued P4/official/period-end/profit-protection exit, and it
+    requires both a sufficiently abnormal signal day and a completed rebound
+    close on the execution day.  Missing prices mean "keep the SELL pending".
+    """
+    if not guard_cfg.get("enabled"):
+        return False
+    if order.reason not in set(guard_cfg.get("eligible_exit_reasons", ())):
+        return False
+    if order.signal_date >= target_date:
+        return False
+
+    signal_row = (
+        db.query(DailyPrice)
+        .filter(
+            DailyPrice.stock_id == order.stock_id,
+            DailyPrice.trade_date == order.signal_date,
+        )
+        .first()
+    )
+    execution_row = (
+        db.query(DailyPrice)
+        .filter(
+            DailyPrice.stock_id == order.stock_id,
+            DailyPrice.trade_date == target_date,
+        )
+        .first()
+    )
+    if signal_row is None or execution_row is None:
+        return False
+    if signal_row.close_price is None or execution_row.close_price is None:
+        return False
+
+    previous_signal_row = (
+        db.query(DailyPrice)
+        .filter(
+            DailyPrice.stock_id == order.stock_id,
+            DailyPrice.trade_date < order.signal_date,
+        )
+        .order_by(DailyPrice.trade_date.desc())
+        .first()
+    )
+    close_drop_pct = None
+    if previous_signal_row is not None and previous_signal_row.close_price not in (None, 0):
+        close_drop_pct = (
+            float(signal_row.close_price) / float(previous_signal_row.close_price) - 1.0
+        ) * 100.0
+
+    range_pct = None
+    if signal_row.high_price not in (None, 0) and signal_row.low_price is not None:
+        range_pct = (
+            (float(signal_row.high_price) - float(signal_row.low_price))
+            / float(signal_row.high_price)
+        ) * 100.0
+
+    panic_by_close = (
+        close_drop_pct is not None
+        and close_drop_pct <= float(guard_cfg.get("signal_day_close_drop_pct", -6.0))
+    )
+    panic_by_range = (
+        range_pct is not None
+        and range_pct >= float(guard_cfg.get("signal_day_range_pct", 8.0))
+    )
+    if not (panic_by_close or panic_by_range):
+        return False
+
+    rebound_pct = (
+        float(execution_row.close_price) / float(signal_row.close_price) - 1.0
+    ) * 100.0
+    return rebound_pct > float(guard_cfg.get("execution_day_rebound_pct", 0.0))
+
+
 def execute_pending_strategy_orders(
     db: Session, *, target_date: date, strategy_version: str = STRATEGY_VERSION
 ) -> Dict[str, int]:
@@ -2825,6 +2941,7 @@ def execute_pending_strategy_orders(
     這裡先前都拿 v1 的資金額度執行，任何非 v1 策略會被靜默套用錯誤的單位金額）。
     """
     params = STRATEGY_PARAMS_BY_VERSION[strategy_version]
+    reversal_guard_cfg = params.get("pending_exit_reversal_guard") or {}
     portfolio = _get_or_create_portfolio(db, strategy_version)
     policy = resolve_market_trade_policy(db, target_date=target_date, strategy_version=strategy_version)
     if policy["state"] in set((params.get("market_policy") or {}).get("strict_states", ())):
@@ -2863,6 +2980,68 @@ def execute_pending_strategy_orders(
 
     for order in orders:
         if order.action == ACTION_SELL:
+            if _pending_exit_reversal_guard_triggered(
+                db,
+                order=order,
+                target_date=target_date,
+                guard_cfg=reversal_guard_cfg,
+            ):
+                position = (
+                    db.query(ShadowVirtualPosition)
+                    .filter(
+                        ShadowVirtualPosition.strategy_version == strategy_version,
+                        ShadowVirtualPosition.stock_id == order.stock_id,
+                    )
+                    .first()
+                )
+                actual_return = None
+                position_units = 0
+                if position is not None:
+                    position_units = _position_units(db, position.id)
+                    avg_entry = _position_average_entry_price(db, position.id)
+                    close_row = (
+                        db.query(DailyPrice.close_price)
+                        .filter(
+                            DailyPrice.stock_id == order.stock_id,
+                            DailyPrice.trade_date == target_date,
+                        )
+                        .first()
+                    )
+                    if avg_entry not in (None, 0) and close_row is not None and close_row[0] is not None:
+                        actual_return = (float(close_row[0]) / float(avg_entry) - 1.0) * 100.0
+
+                order.status = "CANCELLED"
+                order.reason = f"{order.reason};REBOUND_CONFIRMATION_DEFERRED"
+                snapshot = order.signal_snapshot or {}
+                existing_decision = (
+                    db.query(ShadowStrategyDailyDecision)
+                    .filter(
+                        ShadowStrategyDailyDecision.strategy_version == strategy_version,
+                        ShadowStrategyDailyDecision.trade_date == target_date,
+                        ShadowStrategyDailyDecision.stock_id == order.stock_id,
+                    )
+                    .first()
+                )
+                if existing_decision is None:
+                    db.add(
+                        ShadowStrategyDailyDecision(
+                            strategy_version=strategy_version,
+                            trade_date=target_date,
+                            stock_id=order.stock_id,
+                            stock_name=order.stock_name,
+                            action=ACTION_HOLD,
+                            action_reason="REBOUND_CONFIRMATION_DEFERRED",
+                            p3_selected_today=snapshot.get("p3_selected_today", False),
+                            hit_count=snapshot.get("hit_count_so_far"),
+                            momentum_score=snapshot.get("momentum_score"),
+                            mark_to_market_return_pct=snapshot.get("mark_to_market_return_pct"),
+                            p4_decision=snapshot.get("p4_decision"),
+                            position_units=position_units,
+                            actual_position_return=actual_return,
+                        )
+                    )
+                executed["deferred_rebound"] = executed.get("deferred_rebound", 0) + 1
+                continue
             price_row = (
                 db.query(DailyPrice.low_price)
                 .filter(DailyPrice.stock_id == order.stock_id, DailyPrice.trade_date == target_date)
@@ -4731,6 +4910,8 @@ def run_daily_trading_strategy(
         STRATEGY_VERSION_PROFIT_PROTECTION_202610,
         STRATEGY_VERSION_MARKET_POLICY_202611,
         STRATEGY_VERSION_MARKET_OVERLAY_202611,
+        STRATEGY_VERSION_MARKET_OVERLAY_REBOUND_202612,
+        STRATEGY_VERSION_DUAL_ENGINE_REBOUND_202612,
     }:
         return _run_v1_dual_engine_daily_strategy(db, target_date=target_date, strategy_version=strategy_version)
 
