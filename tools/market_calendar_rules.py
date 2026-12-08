@@ -423,6 +423,39 @@ def expected_return_interval(
     return min(low, high), max(low, high)
 
 
+def panic_rebound_setup(row: pd.Series) -> bool:
+    """Detect a panic flush that can rebound even when the night session is weak.
+
+    This is a point-in-time setup for the next Taiwan session. It requires a
+    large completed-session selloff across the 1/3/5-day windows, a weak
+    cash-session candle, but no further acceleration in the completed TX/MTX
+    night session or US-tech futures. It never uses the target session.
+    """
+    def value(name: str) -> float:
+        if name not in row:
+            return np.nan
+        return pd.to_numeric(row[name], errors="coerce")
+
+    return bool(
+        value("ret_1d") <= -4.0
+        and value("ret_3d") <= -4.0
+        and value("ret_5d") <= -4.0
+        and value("intraday_pct") <= -3.0
+        and value("tx_night_return_pct") >= -1.0
+        and value("mtx_night_return_pct") >= -1.0
+        and value("tw_vix_change") < 5.0
+        and (pd.isna(value("us_nq_change")) or value("us_nq_change") > -2.0)
+        and (pd.isna(value("us_sox_change")) or value("us_sox_change") > -4.5)
+    )
+
+
+def adjust_direction_for_momentum(row: pd.Series, direction: str) -> str:
+    """Make the broad label coherent with a panic-rebound override."""
+    if panic_rebound_setup(row) and direction == "走低":
+        return "震盪"
+    return direction
+
+
 def binary_prediction_with_momentum(
     row: pd.Series,
     expected_return: float,
@@ -522,6 +555,8 @@ def binary_prediction_with_momentum(
     )
     if local_risk_off or overbought_distribution:
         return "偏跌"
+    if panic_rebound_setup(row):
+        return "偏漲"
     if positioned_night_rebound:
         return "偏漲"
     if rebound_continuation:
@@ -570,6 +605,13 @@ def interpret_factor_changes(row: pd.Series) -> List[Dict[str, object]]:
 
     if value("ret_3d") <= -2.5 and value("ret_5d") <= -2.5:
         add("短線超跌", "偏漲", "大盤短線跌幅擴大，若夜盤止穩，反彈機率上升。", ["ret_3d", "ret_5d"])
+    if panic_rebound_setup(row):
+        add(
+            "恐慌急跌後反彈",
+            "偏漲",
+            "現貨已出現 1/3/5 日同步急跌與弱收，但夜盤沒有再加速下殺；隔日較容易先出現技術性反彈，不宜只沿用跌勢延續判斷。",
+            ["ret_1d", "ret_3d", "ret_5d", "intraday_pct", "tx_night_return_pct", "mtx_night_return_pct", "tw_vix_change", "us_nq_change", "us_sox_change"],
+        )
     if (
         value("ret_3d") > 0.0
         and value("ret_5d") <= -3.0
@@ -916,6 +958,7 @@ def walk_forward_rule_predictions(
             lift_power=lift_power,
             support_power=support_power,
         )
+        prediction = adjust_direction_for_momentum(test_states.iloc[0], prediction)
         actual = test.iloc[0]
         predicted_binary = binary_prediction_with_momentum(
             test_states.iloc[0], expected_return

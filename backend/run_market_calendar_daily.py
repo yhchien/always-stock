@@ -31,6 +31,7 @@ from tools.market_calendar_rules import (  # noqa: E402
     add_factor_states,
     binary_label_from_return,
     binary_prediction_with_momentum,
+    adjust_direction_for_momentum,
     build_rule_panel,
     discover_rules,
     expected_return_with_factor_blend,
@@ -386,6 +387,7 @@ def generate_daily_prediction(target_date: date, history_days: int = 120) -> Dic
     latest_row = latest_states.iloc[0]
     fallback = float(train["target_return"].mean())
     direction, expected_return, matched = predict_with_rules(latest_row, rules, fallback)
+    direction = adjust_direction_for_momentum(latest_row, direction)
     baseline_binary = binary_prediction_with_momentum(latest_row, expected_return)
     overnight_model = fit_overnight_return_model(train)
     factor_model = fit_factor_return_model(train)

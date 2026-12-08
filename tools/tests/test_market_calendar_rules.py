@@ -7,8 +7,10 @@ from tools.market_calendar_rules import (
     binary_label_from_return,
     binary_prediction_with_momentum,
     build_rule_panel,
+    adjust_direction_for_momentum,
     expected_return_with_overnight,
     fit_overnight_return_model,
+    panic_rebound_setup,
 )
 from tools.market_calendar import _effective_change, _rolling_z
 
@@ -86,6 +88,25 @@ def test_binary_label_collapses_by_return_sign():
         }),
         -0.65,
     ) == "偏漲"
+
+
+def test_panic_flush_can_rebound_without_a_positive_night_session():
+    row = pd.Series({
+        "ret_1d": -5.07,
+        "ret_3d": -5.73,
+        "ret_5d": -5.43,
+        "intraday_pct": -3.88,
+        "tx_night_return_pct": -0.91,
+        "mtx_night_return_pct": -0.90,
+        "tw_vix_change": 3.35,
+        "us_nq_change": -1.61,
+        "us_sox_change": -3.96,
+    })
+    assert panic_rebound_setup(row) is True
+    assert binary_prediction_with_momentum(row, -0.8) == "偏漲"
+    assert adjust_direction_for_momentum(row, "走低") == "震盪"
+    row["tx_night_return_pct"] = -1.4
+    assert panic_rebound_setup(row) is False
 
 
 def test_factor_states_are_low_middle_high():

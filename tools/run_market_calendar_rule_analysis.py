@@ -20,6 +20,7 @@ try:
         predict_with_rules,
         binary_label_from_return,
         binary_prediction_with_momentum,
+        adjust_direction_for_momentum,
         expected_return_with_factor_blend,
         expected_return_interval,
         fit_factor_return_model,
@@ -37,6 +38,7 @@ except ModuleNotFoundError:  # direct ``python3 tools/run_...py`` execution
         predict_with_rules,
         binary_label_from_return,
         binary_prediction_with_momentum,
+        adjust_direction_for_momentum,
         expected_return_with_factor_blend,
         expected_return_interval,
         fit_factor_return_model,
@@ -206,6 +208,7 @@ def main() -> int:
     predictions = []
     for _, row in test_states.iterrows():
         direction, expected_return, matched = predict_with_rules(row, rules, fallback)
+        direction = adjust_direction_for_momentum(row, direction)
         predicted_binary = binary_prediction_with_momentum(row, expected_return)
         final_return = expected_return_with_factor_blend(
             row, expected_return, predicted_binary, overnight_model, factor_model
@@ -277,6 +280,7 @@ def main() -> int:
     latest_states = add_factor_states(latest_raw, cutoffs)
     latest_row = latest_states.iloc[0]
     latest_direction, expected_return, matched = predict_with_rules(latest_row, rules, fallback)
+    latest_direction = adjust_direction_for_momentum(latest_row, latest_direction)
     latest_binary = binary_prediction_with_momentum(latest_row, expected_return)
     latest_return = expected_return_with_factor_blend(
         latest_row, expected_return, latest_binary, overnight_model, factor_model
