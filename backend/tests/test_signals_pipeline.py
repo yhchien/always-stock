@@ -30,6 +30,7 @@ from app.signals import pipeline as pipeline_mod
 from app.signals.pipeline import (
     _build_batches,
     _cap_llm_input,
+    _has_prior_successful_snapshot_job,
     _order_llm_input,
     _partition_stage_results,
     _run_parallel_batches,
@@ -64,6 +65,35 @@ def _seed_pending_job(
             )
         )
         db.commit()
+
+
+def test_partial_retry_detects_prior_successful_snapshot_job(session_factory):
+    target_date = date(2026, 4, 25)
+    completed_job_id = str(uuid.uuid4())
+    retry_job_id = str(uuid.uuid4())
+    with session_factory() as db:
+        db.add_all(
+            [
+                SignalGenerationJob(
+                    job_id=completed_job_id,
+                    snapshot_date=target_date,
+                    triggered_by="cron",
+                    status="done",
+                ),
+                SignalGenerationJob(
+                    job_id=retry_job_id,
+                    snapshot_date=target_date,
+                    triggered_by="cron",
+                    status="partial_failure",
+                ),
+            ]
+        )
+        db.commit()
+
+        assert _has_prior_successful_snapshot_job(db, target_date, retry_job_id)
+        assert not _has_prior_successful_snapshot_job(
+            db, date(2026, 4, 26), retry_job_id
+        )
 
 
 def test_build_pipeline_market_context_ignores_persisted_external_risk_context(

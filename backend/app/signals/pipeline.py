@@ -899,8 +899,15 @@ def run_signal_pipeline_sync(
                     pct=98,
                     label="保存 P3 與 P4 結果",
                 )
-                _persist_snapshot(db, target_date, failed_payload, job_id)
-                signal_archive.clear_signal_watch_hits_for_date(db, target_date)
+                if _has_prior_successful_snapshot_job(db, target_date, job_id):
+                    logger.warning(
+                        "Preserving prior successful snapshot: target_date=%s job_id=%s",
+                        target_date,
+                        job_id,
+                    )
+                else:
+                    _persist_snapshot(db, target_date, failed_payload, job_id)
+                    signal_archive.clear_signal_watch_hits_for_date(db, target_date)
                 _mark_partial_failure(
                     db,
                     job,
@@ -1193,8 +1200,19 @@ def run_signal_pipeline_sync(
                 pct=98,
                 label="保存 P3 與 P4 結果",
             )
-            _persist_snapshot(db, target_date, final_payload, job_id)
-            signal_archive.persist_signal_watch_hits(db, target_date, final_payload, job_id)
+            preserve_prior_snapshot = bool(technical_failures) and _has_prior_successful_snapshot_job(
+                db, target_date, job_id
+            )
+            if preserve_prior_snapshot:
+                logger.warning(
+                    "Preserving prior successful snapshot after partial failure: "
+                    "target_date=%s job_id=%s",
+                    target_date,
+                    job_id,
+                )
+            else:
+                _persist_snapshot(db, target_date, final_payload, job_id)
+                signal_archive.persist_signal_watch_hits(db, target_date, final_payload, job_id)
 
             if technical_failures:
                 _mark_partial_failure(
@@ -1509,8 +1527,19 @@ def _run_p4_tracking_only_day(
         pct=98,
         label="保存 P4 追蹤結果",
     )
-    _persist_snapshot(db, target_date, payload, job_id)
-    signal_archive.clear_signal_watch_hits_for_date(db, target_date)
+    preserve_prior_snapshot = bool(technical_failures) and _has_prior_successful_snapshot_job(
+        db, target_date, job_id
+    )
+    if preserve_prior_snapshot:
+        logger.warning(
+            "Preserving prior successful snapshot after tracking-only partial failure: "
+            "target_date=%s job_id=%s",
+            target_date,
+            job_id,
+        )
+    else:
+        _persist_snapshot(db, target_date, payload, job_id)
+        signal_archive.clear_signal_watch_hits_for_date(db, target_date)
     if technical_failures:
         _mark_partial_failure(
             db,
@@ -1615,6 +1644,30 @@ def _mark_done(db: Session, job: SignalGenerationJob) -> None:
     job.progress_pct = 100
     job.finished_at = datetime.utcnow()
     db.commit()
+
+
+def _has_prior_successful_snapshot_job(
+    db: Session,
+    target_date: date,
+    current_job_id: str,
+) -> bool:
+    """Return whether this data date already has a completed production run.
+
+    A later partial retry must not replace a usable snapshot created by an
+    earlier successful run. The workflow-level dedupe prevents most retries;
+    this second guard protects the database when a manual retry or a race still
+    reaches the pipeline.
+    """
+    return (
+        db.query(SignalGenerationJob.job_id)
+        .filter(
+            SignalGenerationJob.snapshot_date == target_date,
+            SignalGenerationJob.status == "done",
+            SignalGenerationJob.job_id != current_job_id,
+        )
+        .first()
+        is not None
+    )
 
 
 def _mark_partial_failure(

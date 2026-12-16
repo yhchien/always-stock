@@ -132,9 +132,64 @@ jobs:
               print(f"{target_date} is not a trading day; skip signal pipeline")
           PY
 
+      - name: Check whether target already completed
+        id: dedupe
+        working-directory: backend
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          TARGET_DATE: ${{ steps.resolve.outputs.target_date }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from datetime import date
+
+          from app.database import SessionLocal
+          from app.models import SignalGenerationJob, SignalSnapshot
+
+          target_date = date.fromisoformat(os.environ["TARGET_DATE"])
+          event_name = os.environ["EVENT_NAME"]
+          with SessionLocal() as db:
+              has_snapshot = (
+                  db.query(SignalSnapshot.id)
+                  .filter(SignalSnapshot.snapshot_date == target_date)
+                  .first()
+                  is not None
+              )
+              has_successful_job = (
+                  db.query(SignalGenerationJob.job_id)
+                  .filter(
+                      SignalGenerationJob.snapshot_date == target_date,
+                      SignalGenerationJob.status == "done",
+                  )
+                  .first()
+                  is not None
+              )
+
+          # Automatic workflow_run events are caused by an upstream margin
+          # job. Do not re-run an already completed data date merely because
+          # the upstream workflow ran again. Manual dispatch remains an
+          # explicit way to repair or regenerate a date.
+          already_complete = (
+              "true"
+              if event_name == "workflow_run" and has_snapshot and has_successful_job
+              else "false"
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"already_complete={already_complete}\n")
+          print(
+              f"target_date={target_date} has_snapshot={has_snapshot} "
+              f"has_successful_job={has_successful_job} "
+              f"already_complete={already_complete}"
+          )
+          PY
+
       - name: Run signal pipeline
         id: signals
-        if: steps.trading_day.outputs.is_trading_day == 'true'
+        if: >-
+          steps.trading_day.outputs.is_trading_day == 'true' &&
+          steps.dedupe.outcome == 'success' &&
+          steps.dedupe.outputs.already_complete != 'true'
         working-directory: backend
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -177,8 +232,16 @@ jobs:
             echo "Trading-day check failed; refusing to run or pass the signal pipeline."
             exit 1
           fi
+          if [ "${{ steps.dedupe.outcome }}" != "success" ]; then
+            echo "Dedupe check failed; refusing to run or pass the signal pipeline."
+            exit 1
+          fi
           if [ "${{ steps.trading_day.outputs.is_trading_day }}" != "true" ]; then
             echo "Status: skipped (target date is not a stock trading day)"
+            exit 0
+          fi
+          if [ "${{ steps.dedupe.outputs.already_complete }}" = "true" ]; then
+            echo "Status: skipped (target date already has a successful signal snapshot)"
             exit 0
           fi
           FINAL_EXIT="${{ steps.signals.outputs.pipeline_exit }}"
