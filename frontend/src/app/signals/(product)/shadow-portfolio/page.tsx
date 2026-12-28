@@ -296,6 +296,7 @@ function HistoryPeriodRow({
     0,
   )
   const strategyDayCount = period.trading_days.filter((day) => !day.settlement_reset).length
+  const emptySettlement = period.completed_trade_count === 0
   return (
     <div className="border-b border-slate-800/80 last:border-b-0">
       <button
@@ -308,7 +309,9 @@ function HistoryPeriodRow({
         <span className="font-mono text-slate-200">
           {period.start_date ?? "—"} ～ {period.end_date ?? "—"}
         </span>
-        <span className="text-slate-400">{strategyDayCount} 日 + 結算</span>
+        <span className={emptySettlement ? "text-amber-300" : "text-slate-400"}>
+          {emptySettlement ? "無成交・現金結算" : `${strategyDayCount} 日 + 結算`}
+        </span>
         <span className={returnTone(period.period_return_pct)}>{formatPct(period.period_return_pct)}</span>
         <span className="text-slate-400">
           勝率 {period.win_rate_pct === null ? "—" : `${period.win_rate_pct.toFixed(1)}%`}
@@ -336,7 +339,9 @@ function HistoryPeriodRow({
             hash={period.strategy_config_hash}
           />
           <p className="mb-3 text-[11px] text-amber-300/80">
-            {strategyDayCount} 個策略交易日後，{period.end_date} 完成期末結算；下一循環本金重設為 {formatMoney(period.settlement_cash)} 元。
+            {emptySettlement
+              ? `${strategyDayCount} 個策略交易日內沒有持倉，${period.end_date} 完成現金結算；下一循環本金重設為 ${formatMoney(period.settlement_cash)} 元。`
+              : `${strategyDayCount} 個策略交易日後，${period.end_date} 完成期末結算；下一循環本金重設為 ${formatMoney(period.settlement_cash)} 元。`}
             期間報酬依實際結算成交價計算。
           </p>
           <div className="overflow-hidden rounded-lg border border-slate-800">

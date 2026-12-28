@@ -21,6 +21,7 @@ from app.models import (
     ShadowPositionLot,
     ShadowCompletedTrade,
     ShadowPortfolioDailySnapshot,
+    ShadowStrategyCycleArchive,
     ShadowStrategyOrder,
     ShadowVirtualPortfolio,
     ShadowVirtualPosition,
@@ -459,3 +460,53 @@ def test_shadow_history_periods_returns_only_completed_intervals(api):
         ("2026-09-08", "2026-10-14"),
     ]
     assert body["periods"][1]["trading_days"][-1]["trade_date"] == "2026-10-14"
+
+
+def test_shadow_history_periods_keeps_completed_cycle_without_trades(api):
+    client, db = api
+    db.add(
+        ShadowStrategyCycleArchive(
+            strategy_version="V1_MARKET_OVERLAY_202611",
+            cycle_number=4,
+            cycle_start_trade_date=date(2026, 11, 16),
+            cycle_end_trade_date=date(2026, 12, 18),
+            status="COMPLETED",
+            initial_capital=600000.0,
+            strategy_config={"initial_capital": 600000.0},
+            strategy_config_hash="cycle-4-hash",
+        )
+    )
+    db.add_all(
+        [
+            ShadowPortfolioDailySnapshot(
+                strategy_version="V1_MARKET_OVERLAY_202611",
+                trade_date=trade_date,
+                cash=600000.0,
+                invested_cost=0.0,
+                market_value=0.0,
+                total_equity=600000.0,
+                total_return_pct=0.0,
+                realized_pnl=0.0,
+                unrealized_pnl=0.0,
+                position_count=0,
+                total_units=0,
+                cycle_number=4,
+            )
+            for trade_date in [date(2026, 11, 16), date(2026, 12, 18)]
+        ]
+    )
+    db.commit()
+
+    res = client.get(
+        "/api/signals/shadow-portfolio/history/periods",
+        params={"strategy_version": "V1_MARKET_OVERLAY_202611"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert len(body["periods"]) == 1
+    period = body["periods"][0]
+    assert period["cycle_number"] == 4
+    assert period["start_date"] == "2026-11-16"
+    assert period["end_date"] == "2026-12-18"
+    assert period["completed_trade_count"] == 0
+    assert period["settlement_cash"] == 600000.0

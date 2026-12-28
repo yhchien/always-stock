@@ -775,17 +775,42 @@ def get_shadow_history_periods(
     historical section stable while the current cycle continues to append
     snapshots and pending orders.
     """
-    settlement_dates = [
-        row[0]
-        for row in db.query(ShadowCompletedTrade.exit_execution_date)
+    # Do not derive the period list only from completed trades.  A cycle can
+    # complete with zero open positions, in which case the reset correctly
+    # writes the cycle archive but has no lot to append to
+    # ``shadow_completed_trades``.  The old trade-only query made that whole
+    # cycle disappear from the history UI.
+    archives = (
+        db.query(ShadowStrategyCycleArchive)
+        .filter(
+            ShadowStrategyCycleArchive.strategy_version == strategy_version,
+            ShadowStrategyCycleArchive.status == "COMPLETED",
+        )
+        .order_by(ShadowStrategyCycleArchive.cycle_number.asc())
+        .all()
+    )
+    archives_by_cycle = {archive.cycle_number: archive for archive in archives}
+    legacy_settlement_cycles = (
+        db.query(
+            ShadowCompletedTrade.cycle_number,
+            func.min(ShadowCompletedTrade.exit_execution_date),
+        )
         .filter(
             ShadowCompletedTrade.strategy_version == strategy_version,
             ShadowCompletedTrade.exit_reason.in_(SETTLEMENT_EXIT_REASONS),
         )
-        .distinct()
-        .order_by(ShadowCompletedTrade.exit_execution_date.asc())
+        .group_by(ShadowCompletedTrade.cycle_number)
         .all()
-    ]
+    )
+    # Older rows may predate cycle-archive backfill.  Keep those historical
+    # settlement periods visible while preferring the archive as the source of
+    # truth whenever both records exist.
+    cycle_numbers = set(archives_by_cycle)
+    cycle_numbers.update(cycle_number for cycle_number, _ in legacy_settlement_cycles)
+    settlement_by_cycle = {
+        cycle_number: settlement_date
+        for cycle_number, settlement_date in legacy_settlement_cycles
+    }
     snapshot_date_query = (
         db.query(ShadowPortfolioDailySnapshot.trade_date)
         .filter(ShadowPortfolioDailySnapshot.strategy_version == strategy_version)
@@ -793,7 +818,33 @@ def get_shadow_history_periods(
     )
     periods: List[ShadowHistoryResponse] = []
     previous_settlement: Optional[date] = None
-    for settlement_date in settlement_dates:
+    period_cycles = sorted(
+        cycle_numbers,
+        key=lambda cycle_number: (
+            settlement_by_cycle.get(cycle_number)
+            or archives_by_cycle[cycle_number].cycle_end_trade_date
+            or date.max,
+            cycle_number,
+        ),
+    )
+    for cycle_number in period_cycles:
+        archive = archives_by_cycle.get(cycle_number)
+        settlement_trade = (
+            db.query(func.min(ShadowCompletedTrade.exit_execution_date))
+            .filter(
+                ShadowCompletedTrade.strategy_version == strategy_version,
+                ShadowCompletedTrade.cycle_number == cycle_number,
+                ShadowCompletedTrade.exit_reason.in_(SETTLEMENT_EXIT_REASONS),
+            )
+            .scalar()
+        )
+        # For a cycle with actual settlement trades, use the execution date so
+        # the existing settlement-day display remains unchanged.  For an empty
+        # cycle, the archive's final trading date is the only persisted
+        # boundary and is still enough to render the completed period.
+        settlement_date = settlement_trade or (archive.cycle_end_trade_date if archive else None)
+        if settlement_date is None:
+            continue
         period_snapshots = snapshot_date_query.filter(
             ShadowPortfolioDailySnapshot.trade_date <= settlement_date,
         )
@@ -812,6 +863,15 @@ def get_shadow_history_periods(
                 db=db,
             )
             if period.trading_days:
+                # An empty cycle has no settlement trade to help
+                # ``_history_cycle_metadata`` identify its archive.  Pin the
+                # immutable config explicitly so the row cannot inherit the
+                # next live cycle's label/config.
+                if not settlement_trade and archive is not None:
+                    period.cycle_number = archive.cycle_number
+                    period.strategy_config = archive.strategy_config
+                    period.strategy_config_hash = archive.strategy_config_hash
+                    period.settlement_cash = archive.initial_capital
                 periods.append(period)
         previous_settlement = settlement_date
 
