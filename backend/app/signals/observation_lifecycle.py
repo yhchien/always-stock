@@ -148,6 +148,16 @@ STOP_CONFIRMATION_POLICY = {
 # COMPOSITE_RISK_EXCLUDE pending 狀態機常數
 COMPOSITE_RISK_REASON = "COMPOSITE_RISK_EXCLUDE"
 PENDING_STOP_STATUS_ACTIVE = "ACTIVE"
+
+# RISK_OFF 下的加速停止仍保留給真正的結構性失效。只有「動能 + 催化劑」的
+# 軟性警訊，且個股仍站在 MA20 上、當日收盤沒有明顯破壞時，先留一個複核日。
+# hard exclusion、reversal failure、participation failure 仍照原規則處理；
+# 第二次相同核心失效也會走原本的 sustained-stop。
+RISK_OFF_SOFT_STOP_RS_MIN = 95.0
+RISK_OFF_SOFT_STOP_MIN_DISTANCE_TO_MA20 = 0.0
+RISK_OFF_SOFT_STOP_MIN_CLOSE_LOCATION_PCT = 60.0
+RISK_OFF_SOFT_STOP_MAX_DAILY_CHANGE_PCT = -2.0
+RISK_OFF_SOFT_STOP_REASON = "RISK_OFF_ACCELERATED_STOP_DEFERRED_STRONG_RELATIVE_STRENGTH"
 # pending 建立後最多容忍幾次「既未恢復也未確認」的複核（第 3 次遇到同樣情況時過期
 # 清除，回到一般 lifecycle，不強制 STOP——「沒有證明恢復」不等於「證明失效」）。
 COMPOSITE_PENDING_MAX_REVIEWS = 2
@@ -1313,6 +1323,25 @@ def decide_observation_action(
             and len(current_core_failed) >= 2
             and current_core_failed & {"MOMENTUM_STRUCTURE", "PARTICIPATION"}
         ):
+            if _should_defer_risk_off_soft_stop(
+                current_backend_evidence,
+                current_core_failed,
+                latest_valid_reviews,
+            ):
+                return ObservationDecision(
+                    decision=DECISION_CAUTION,
+                    reason_codes=_dedupe(
+                        reason_codes + [RISK_OFF_SOFT_STOP_REASON]
+                    ),
+                    reason=(
+                        "大盤處於風險退潮，但個股仍維持高相對強度、站在 MA20 上方，"
+                        "且當日收盤未出現明顯結構破壞；先保留一個複核日，若失效訊號持續"
+                        "再停止觀察。"
+                    ),
+                    caution_dimensions=sorted(set(caution_dimensions)),
+                    failed_dimensions=sorted(current_core_failed),
+                    pending_stop_update="CLEAR",
+                )
             return ObservationDecision(
                 decision=DECISION_STOP,
                 reason_codes=[_risk_off_accelerated_stop_reason(current_core_failed)],
@@ -2822,6 +2851,76 @@ def _risk_off_accelerated_stop_reason(dimensions: set[str]) -> str:
     if dimensions == {"PARTICIPATION", "CATALYST_THESIS"}:
         return "RISK_OFF_ACCELERATED_PARTICIPATION_AND_CATALYST_FAILURE"
     return "RISK_OFF_ACCELERATED_MULTI_DIMENSION_FAILURE"
+
+
+def _should_defer_risk_off_soft_stop(
+    backend: Dict[str, Any],
+    dimensions: set[str],
+    latest_valid_reviews: Sequence[Dict[str, Any]],
+) -> bool:
+    """Keep one strong relative-strength stock in CAUTION for one more review.
+
+    ``CATALYST_THESIS`` weakening is not the same as a business/theme
+    invalidation. In a risk-off market it is useful as a warning, but it should
+    not override a still-intact price structure on its first occurrence. The
+    prior review check makes this a one-review grace period; if the same two
+    core dimensions remain failed on the next review, the normal sustained-stop
+    path is allowed to stop it.
+    """
+    if dimensions != {"MOMENTUM_STRUCTURE", "CATALYST_THESIS"}:
+        return False
+    hard = backend.get("hard_exclusion") or {}
+    if hard.get("excluded"):
+        return False
+    reversal = backend.get("reversal_failure_check") or {}
+    if reversal.get("triggered"):
+        return False
+    if backend.get("failed_follow_through"):
+        return False
+
+    market_rs = backend.get("market_rs")
+    if not isinstance(market_rs, (int, float)) or market_rs < RISK_OFF_SOFT_STOP_RS_MIN:
+        return False
+
+    technical = (backend.get("deterministic_signals") or {}).get(
+        "technical_assessment"
+    ) or {}
+    if str(technical.get("state") or "").upper() == "BROKEN":
+        return False
+    trend_detail = (
+        ((technical.get("families") or {}).get("trend_ma") or {}).get("detail")
+        or {}
+    )
+    distance_to_ma20 = trend_detail.get("distance_to_ma20")
+    if (
+        not isinstance(distance_to_ma20, (int, float))
+        or distance_to_ma20 < RISK_OFF_SOFT_STOP_MIN_DISTANCE_TO_MA20
+    ):
+        return False
+
+    close = backend.get("close_1d")
+    high = backend.get("high_1d")
+    low = backend.get("low_1d")
+    if not all(isinstance(value, (int, float)) for value in (close, high, low)):
+        return False
+    span = float(high) - float(low)
+    close_location_pct = ((float(close) - float(low)) / span) * 100.0 if span > 0 else 100.0
+    if close_location_pct < RISK_OFF_SOFT_STOP_MIN_CLOSE_LOCATION_PCT:
+        return False
+    daily_change = backend.get("price_change_1d")
+    if (
+        not isinstance(daily_change, (int, float))
+        or daily_change < RISK_OFF_SOFT_STOP_MAX_DAILY_CHANGE_PCT
+    ):
+        return False
+
+    prior = latest_valid_reviews[-1] if latest_valid_reviews else None
+    prior_failed = {
+        str(value)
+        for value in (prior or {}).get("failed_dimensions", [])
+        if value in CORE_DIMENSIONS
+    }
+    return not dimensions.issubset(prior_failed)
 
 
 def _continue_reason_code(

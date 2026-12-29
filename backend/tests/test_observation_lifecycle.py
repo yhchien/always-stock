@@ -834,6 +834,91 @@ def test_risk_off_regime_accelerates_stop_without_waiting_second_day():
     ]
 
 
+def test_risk_off_soft_momentum_catalyst_failure_gets_one_review_grace():
+    """高 RS、仍站在 MA20 上且收盤沒有破壞時，RISK_OFF 的軟性
+    MOMENTUM+CATALYST 失效先 CAUTION；這涵蓋華城 12/28 的誤殺型態。"""
+    evidence = _healthy_evidence()
+    evidence.update(
+        {
+            "market_regime": "RISK_OFF",
+            "tracking_state": "DETERIORATING",
+            "momentum_phase": "weakening",
+            "market_rs": 95.8,
+            "price_change_1d": -0.16,
+            "high_1d": 616.0,
+            "low_1d": 594.0,
+            "close_1d": 610.0,
+            "failed_follow_through": False,
+            "reversal_failure_check": {"triggered": False},
+            "deterministic_signals": {
+                **evidence["deterministic_signals"],
+                "technical_assessment": {
+                    "state": "NEUTRAL",
+                    "families": {
+                        "trend_ma": {"detail": {"distance_to_ma20": 11.4}}
+                    },
+                },
+            },
+        }
+    )
+    decision = lifecycle.decide_observation_action(
+        current_backend_evidence=evidence,
+        external_thesis_assessment=_external(
+            assessment="THESIS_WEAKENING", catalyst="WEAKENING"
+        ),
+        latest_valid_reviews=[
+            {"decision": "CAUTION", "failed_dimensions": []}
+        ],
+        current_observation={"baseline_quality": "P3_COMPLETE"},
+    )
+    assert decision.decision == "CAUTION"
+    assert "RISK_OFF_ACCELERATED_STOP_DEFERRED_STRONG_RELATIVE_STRENGTH" in decision.reason_codes
+
+
+def test_risk_off_soft_stop_grace_does_not_repeat_for_same_failed_dimensions():
+    evidence = _healthy_evidence()
+    evidence.update(
+        {
+            "market_regime": "RISK_OFF",
+            "tracking_state": "DETERIORATING",
+            "momentum_phase": "weakening",
+            "market_rs": 95.8,
+            "price_change_1d": -0.16,
+            "high_1d": 616.0,
+            "low_1d": 594.0,
+            "close_1d": 610.0,
+            "failed_follow_through": False,
+            "reversal_failure_check": {"triggered": False},
+            "deterministic_signals": {
+                **evidence["deterministic_signals"],
+                "technical_assessment": {
+                    "state": "NEUTRAL",
+                    "families": {
+                        "trend_ma": {"detail": {"distance_to_ma20": 11.4}}
+                    },
+                },
+            },
+        }
+    )
+    decision = lifecycle.decide_observation_action(
+        current_backend_evidence=evidence,
+        external_thesis_assessment=_external(
+            assessment="THESIS_WEAKENING", catalyst="WEAKENING"
+        ),
+        latest_valid_reviews=[
+            {
+                "decision": "CAUTION",
+                "failed_dimensions": ["MOMENTUM_STRUCTURE", "CATALYST_THESIS"],
+            }
+        ],
+        current_observation={"baseline_quality": "P3_COMPLETE"},
+    )
+    assert decision.decision == "STOP_OBSERVING"
+    assert decision.reason_codes == [
+        "RISK_OFF_ACCELERATED_MOMENTUM_AND_CATALYST_FAILURE"
+    ]
+
+
 def test_bull_trend_regime_does_not_accelerate_stop_with_same_evidence():
     """同一份「2 個核心維度失效」證據，regime 若不是 RISK_OFF（這裡用預設的
     BULL_TREND）就不該加速——加速只限 RISK_OFF，範圍刻意窄。"""
