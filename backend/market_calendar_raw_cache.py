@@ -278,10 +278,18 @@ def load_or_update_market_calendar_data(db, target_date: date, history_days: int
         _upsert_raw(db, latest)
 
     if _needs_overnight_refresh(db, target_date):
+        # Rebuild a recent window instead of only the target row.  Volume
+        # change factors require the preceding overnight session, and older
+        # cache rows may have been created while TAIFEX was unavailable.
+        overnight_start = signal_date - timedelta(days=max(history_days, 30))
+        overnight_target_dates = sorted(
+            set(raw["trade_date"].dt.strftime("%Y-%m-%d").tolist())
+            | {target_date.isoformat()}
+        )
         latest_overnight = build_overnight(
-            signal_date - timedelta(days=7),
+            overnight_start,
             target_date,
-            target_dates=[target_date.isoformat()],
+            target_dates=overnight_target_dates,
         )
         _upsert_overnight(db, latest_overnight)
         _carry_forward_last_taifex_night(
