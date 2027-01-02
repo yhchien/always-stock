@@ -147,6 +147,52 @@ def _source_is_missing(value: object) -> bool:
     return isinstance(value, dict) and value.get("status") == "missing"
 
 
+def _source_needs_refresh(value: object) -> bool:
+    return isinstance(value, dict) and value.get("status") in {"missing", "carried_forward"}
+
+
+def _has_taifex_night(payload: dict) -> bool:
+    return all(payload.get(f"{prefix}_night_close") is not None for prefix in ("tx", "mtx"))
+
+
+def _carry_forward_last_taifex_night(db, *, target_date: date, latest_cash_date: date) -> bool:
+    """Map the latest real Taiwan night session onto a holiday target.
+
+    TAIFEX can have no row for a holiday target (and its endpoint can be
+    temporarily unavailable).  For a Monday after a Friday holiday, the
+    latest usable session is the prior Taiwan trading session.  Keep the
+    observed source date in metadata so a later fresh session can replace it.
+    """
+    target = db.get(MarketCalendarOvernight, target_date)
+    if target is None or _has_taifex_night(target.payload or {}):
+        return False
+    previous = (
+        db.query(MarketCalendarOvernight)
+        .filter(MarketCalendarOvernight.target_date <= latest_cash_date)
+        .order_by(MarketCalendarOvernight.target_date.desc())
+        .all()
+    )
+    source = next((row for row in previous if _has_taifex_night(row.payload or {})), None)
+    if source is None:
+        return False
+    payload = dict(target.payload or {})
+    for prefix in ("tx", "mtx"):
+        for suffix in ("open", "high", "low", "close", "volume"):
+            key = f"{prefix}_night_{suffix}"
+            payload[key] = (source.payload or {}).get(key)
+    metadata = dict(target.source_metadata or {})
+    for prefix in ("tx", "mtx"):
+        metadata[f"{prefix}_night"] = {
+            "status": "carried_forward",
+            "observed_date": source.target_date.isoformat(),
+            "missing_reason": "holiday_or_source_unavailable",
+        }
+    target.payload = payload
+    target.source_metadata = metadata
+    target.updated_at = datetime.utcnow()
+    return True
+
+
 def _needs_external_refresh(raw: pd.DataFrame, signal_date: date) -> bool:
     """Refresh a cached signal row when a previously late source is missing.
 
@@ -167,8 +213,16 @@ def _needs_external_refresh(raw: pd.DataFrame, signal_date: date) -> bool:
     if not isinstance(metadata, dict):
         return True
     return any(
-        _source_is_missing(metadata.get(name))
-        for name in ("us_vix", "us10y")
+        _source_needs_refresh(metadata.get(name))
+        for name in (
+            "us_vix",
+            "us10y",
+            # These sources can publish after the first pre-open fetch, or
+            # fall back from TAIFEX to FinMind on a later retry.
+            "tw_vix",
+            "mtx_institutional",
+            "mtx_general",
+        )
     )
 
 
@@ -180,8 +234,20 @@ def _needs_overnight_refresh(db, target_date: date) -> bool:
     if not isinstance(metadata, dict):
         return True
     return any(
-        _source_is_missing(metadata.get(name))
-        for name in ("us_sp500", "us_nasdaq", "us_sox", "us_es", "us_nq", "us_ym")
+        _source_needs_refresh(metadata.get(name))
+        for name in (
+            "us_sp500",
+            "us_nasdaq",
+            "us_sox",
+            "us_es",
+            "us_nq",
+            "us_ym",
+            # A holiday can leave the target row present but with no TX/MTX
+            # night session.  Treat that as incomplete so build_overnight can
+            # remap the latest real session to the next Taiwan open.
+            "tx_night",
+            "mtx_night",
+        )
     )
 
 
@@ -218,5 +284,10 @@ def load_or_update_market_calendar_data(db, target_date: date, history_days: int
             target_dates=[target_date.isoformat()],
         )
         _upsert_overnight(db, latest_overnight)
+        _carry_forward_last_taifex_night(
+            db,
+            target_date=target_date,
+            latest_cash_date=signal_date,
+        )
     db.commit()
     return _load_raw(db), _load_overnight(db)

@@ -23,6 +23,23 @@ The daily workflows also run this command best-effort. A temporary outage of
 the official calendar endpoint does not turn a known no-data day into a failed
 workflow; execution fails closed when the requested date is still `UNKNOWN`.
 
+## Market-calendar factor fallbacks
+
+The market-calendar forecast keeps TAIFEX as the primary source. If TAIFEX's
+download endpoints return an error or a cached factor was missing at the first
+fetch, the data collectors use these fallbacks:
+
+- `TaiwanFuturesDaily` from FinMind for TX/MTX `after_market` OHLC and MTX
+  general-session open interest.
+- `TaiwanFuturesInstitutionalInvestors` from FinMind for MTX institutional
+  long/short open interest.
+- The official TAIFEX Taiwan VIX monthly file first, followed by the public
+  daily mirror at `wenchiehlee-money/VIX` only for dates still missing.
+
+Every fallback row records its actual source URL in `source_metadata`. The
+forecast still fails closed when no source returns a complete, date-matched
+factor; it never substitutes zero or a guessed value.
+
 ## Late official notice
 
 ```bash

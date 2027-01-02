@@ -24,6 +24,7 @@ import csv
 import io
 import json
 import logging
+import os
 import re
 import sys
 import time
@@ -45,6 +46,11 @@ TAIFEX_VIX = "https://www.taifex.com.tw/cht/7/getVixData"
 TAIFEX_VIX_MONTH = "https://www.taifex.com.tw/file/taifex/Dailydownload/vix/log2data/{month}new.txt"
 TAIFEX_MTX = "https://www.taifex.com.tw/enl/eng3/futContractsDateDown"
 TAIFEX_DAILY = "https://www.taifex.com.tw/cht/3/futDataDown"
+FINMIND_URL = "https://api.finmindtrade.com/api/v4/data"
+# This is a public, daily-updated mirror of the official TAIFEX Taiwan VIX
+# monthly files.  It is only used when the official file is unavailable or was
+# not published when the first cache fetch ran.
+TAIWAN_VIX_MIRROR = "https://raw.githubusercontent.com/wenchiehlee-money/VIX/main/taiwan_vix_historical.csv"
 CBC_USD_TWD = "https://www.cbc.gov.tw/public/data/OpenData/%E5%A4%96%E5%8C%AF%E5%B1%80/FTDOpenData015.csv"
 YAHOO_CHART = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
 # FRED occasionally accepts the connection but never sends the CSV body.  A
@@ -97,8 +103,12 @@ def attach_source_metadata(
             )
             observation_column = spec.get("observation_date_column")
             observed_date = row.get(observation_column) if observation_column else row.get("trade_date")
+            source_column = spec.get("source_column")
+            row_source = row.get(source_column) if source_column else None
+            if source_column and (row_source is None or pd.isna(row_source)):
+                row_source = spec["source"]
             row_sources[key] = {
-                "source": spec["source"],
+                "source": row_source or spec["source"],
                 "series_id": spec.get("series_id"),
                 "unit": spec.get("unit"),
                 "session": spec.get("session"),
@@ -113,6 +123,83 @@ def attach_source_metadata(
     result = frame.copy()
     result["source_metadata"] = records
     return result
+
+
+def _optional_finmind_token() -> Optional[str]:
+    """Return the configured FinMind token without making it a hard dependency."""
+    if os.environ.get("FINMIND_TOKEN"):
+        return os.environ["FINMIND_TOKEN"]
+    try:
+        from tools.download_market_calendar_margin import load_finmind_token
+
+        return load_finmind_token()
+    except (ImportError, RuntimeError):
+        return None
+
+
+def fetch_finmind_dataset(
+    dataset: str,
+    data_id: str,
+    start: date,
+    end: date,
+) -> pd.DataFrame:
+    """Fetch a FinMind dataset as a bounded fallback for TAIFEX downloads."""
+    token = _optional_finmind_token()
+    if not token:
+        logger.warning("FinMind fallback unavailable: FINMIND_TOKEN is not configured")
+        return pd.DataFrame()
+    try:
+        response = requests.get(
+            FINMIND_URL,
+            params={
+                "dataset": dataset,
+                "data_id": data_id,
+                "start_date": str(start),
+                "end_date": str(end),
+                "token": token,
+            },
+            timeout=60,
+            headers={"User-Agent": "always-stock-market-calendar/1.0"},
+        )
+        response.raise_for_status()
+        body = response.json()
+        if body.get("status") not in (200, "200"):
+            raise RuntimeError(f"FinMind status={body.get('status')}: {body.get('msg')}")
+        rows = body.get("data") or []
+        frame = pd.DataFrame(rows)
+        frame.attrs["source_url"] = FINMIND_URL
+        frame.attrs["series_id"] = f"{dataset}:{data_id}"
+        return frame
+    except (requests.RequestException, ValueError, RuntimeError) as exc:
+        logger.warning(
+            "FinMind %s/%s fallback unavailable for %s-%s: %s",
+            dataset,
+            data_id,
+            start,
+            end,
+            exc,
+        )
+        return pd.DataFrame()
+
+
+def select_finmind_front_contract(frame: pd.DataFrame) -> pd.DataFrame:
+    """Select the nearest non-spread monthly contract for each trade date."""
+    if frame.empty or not {"date", "contract_date"}.issubset(frame.columns):
+        return frame.copy()
+    result = frame.copy()
+    result["date"] = pd.to_datetime(result["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+    result["contract_date"] = result["contract_date"].astype(str).str.strip()
+    result = result.dropna(subset=["date"])
+    result = result[~result["contract_date"].str.contains("/", regex=False)]
+    if result.empty:
+        return result
+    monthly = result[result["contract_date"].str.fullmatch(r"\d{6}")]
+    candidates = monthly if not monthly.empty else result
+    return (
+        candidates.sort_values(["date", "contract_date"])
+        .drop_duplicates("date", keep="first")
+        .reset_index(drop=True)
+    )
 
 
 def _get_json(url: str, params: Optional[Dict[str, str]] = None, timeout: object = 45) -> dict:
@@ -426,9 +513,41 @@ def fetch_taiwan_vix(trading_dates: Iterable[str]) -> pd.DataFrame:
             if trade_date in requested:
                 # Monthly log columns are date, timestamp, closing VIX and
                 # the final-minute average.  Use the closing value (column 3).
-                rows.append({"trade_date": trade_date, "tw_vix": float(numbers[2])})
+                rows.append({
+                    "trade_date": trade_date,
+                    "tw_vix": float(numbers[2]),
+                    "tw_vix_source": TAIFEX_VIX_MONTH.format(month=month),
+                })
         time.sleep(0.05)
-    return _stamp(pd.DataFrame(rows, columns=["trade_date", "tw_vix"]))
+    found = {row["trade_date"] for row in rows}
+    missing = requested - found
+    if missing:
+        try:
+            response = requests.get(
+                TAIWAN_VIX_MIRROR,
+                timeout=(10, 30),
+                headers={"User-Agent": "always-stock-market-calendar/1.0"},
+            )
+            response.raise_for_status()
+            mirror = pd.read_csv(io.StringIO(response.text))
+            date_column = next(column for column in mirror.columns if str(column).strip().lower() in {"date", "trade_date"})
+            value_column = next(column for column in mirror.columns if str(column).strip().upper() in {"IVIXTWN", "TW_VIX", "CLOSE"})
+            mirror["trade_date"] = pd.to_datetime(mirror[date_column], errors="coerce").dt.strftime("%Y-%m-%d")
+            mirror["tw_vix"] = pd.to_numeric(mirror[value_column], errors="coerce")
+            mirror = mirror[mirror["trade_date"].isin(missing)].dropna(subset=["trade_date", "tw_vix"])
+            rows.extend(
+                {
+                    "trade_date": row.trade_date,
+                    "tw_vix": float(row.tw_vix),
+                    "tw_vix_source": TAIWAN_VIX_MIRROR,
+                }
+                for row in mirror[["trade_date", "tw_vix"]].itertuples(index=False)
+            )
+            if len(rows) > len(found):
+                logger.info("Taiwan VIX filled %s dates from public mirror", len(rows) - len(found))
+        except (requests.RequestException, ValueError, StopIteration, pd.errors.ParserError) as exc:
+            logger.warning("Taiwan VIX public mirror unavailable: %s", exc)
+    return _stamp(pd.DataFrame(rows, columns=["trade_date", "tw_vix", "tw_vix_source"]))
 
 
 def _number(value: object) -> Optional[float]:
@@ -467,7 +586,20 @@ def fetch_mtx_general_session(start: date, end: date) -> pd.DataFrame:
                 time.sleep(2 * attempt)
     if response is None or response.status_code >= 400:
         logger.warning("TAIFEX MTX general session unavailable; leaving factor missing")
-        return _stamp(pd.DataFrame(columns=["trade_date", "mtx_day_oi"]))
+        fallback = select_finmind_front_contract(
+            fetch_finmind_dataset("TaiwanFuturesDaily", "MTX", start, end)
+        )
+        if not fallback.empty and "trading_session" in fallback:
+            fallback = fallback[
+                fallback["trading_session"].astype(str).str.lower().isin(
+                    {"position", "general", "一般"}
+                )
+            ]
+        if not fallback.empty:
+            fallback = fallback.rename(columns={"date": "trade_date", "open_interest": "mtx_day_oi"})
+            fallback["mtx_general_source"] = FINMIND_URL
+            return _stamp(fallback[["trade_date", "mtx_day_oi", "mtx_general_source"]])
+        return _stamp(pd.DataFrame(columns=["trade_date", "mtx_day_oi", "mtx_general_source"]))
     reader = csv.DictReader(io.StringIO(response.content.decode("cp950", errors="replace")))
     rows = []
     for row in reader:
@@ -493,11 +625,20 @@ def fetch_mtx_general_session(start: date, end: date) -> pd.DataFrame:
             }
         )
     if not rows:
-        return _stamp(pd.DataFrame(columns=["trade_date", "mtx_day_oi"]))
+        fallback = select_finmind_front_contract(
+            fetch_finmind_dataset("TaiwanFuturesDaily", "MTX", start, end)
+        )
+        fallback = fallback[fallback.get("trading_session", pd.Series(dtype=str)).astype(str).str.lower().isin({"position", "general", "一般"})]
+        if not fallback.empty:
+            fallback = fallback.rename(columns={"date": "trade_date", "open_interest": "mtx_day_oi"})
+            fallback["mtx_general_source"] = FINMIND_URL
+            return _stamp(fallback[["trade_date", "mtx_day_oi", "mtx_general_source"]])
+        return _stamp(pd.DataFrame(columns=["trade_date", "mtx_day_oi", "mtx_general_source"]))
     frame = pd.DataFrame(rows).sort_values(
         ["trade_date", "expiry_key", "pure_month"], ascending=[True, True, False]
     )
     frame = frame.drop_duplicates("trade_date", keep="first").drop(columns=["expiry_key", "pure_month"])
+    frame["mtx_general_source"] = TAIFEX_DAILY
     return _stamp(frame)
 
 
@@ -566,9 +707,26 @@ def fetch_mtx(start: date, end: date) -> pd.DataFrame:
             })
     frame = pd.DataFrame(rows)
     if frame.empty:
-        return _stamp(pd.DataFrame(columns=["trade_date", "mtx_oi_long", "mtx_oi_short", "mtx_oi_net"]))
+        fallback = fetch_finmind_dataset(
+            "TaiwanFuturesInstitutionalInvestors", "MTX", start, end
+        )
+        if not fallback.empty:
+            fallback["trade_date"] = pd.to_datetime(fallback["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+            fallback["mtx_oi_long"] = pd.to_numeric(
+                fallback["long_open_interest_balance_volume"], errors="coerce"
+            )
+            fallback["mtx_oi_short"] = pd.to_numeric(
+                fallback["short_open_interest_balance_volume"], errors="coerce"
+            )
+            fallback = fallback.dropna(subset=["trade_date"])
+            result = fallback.groupby("trade_date", as_index=False)[["mtx_oi_long", "mtx_oi_short"]].sum()
+            result["mtx_oi_net"] = result["mtx_oi_long"] - result["mtx_oi_short"]
+            result["mtx_institutional_source"] = FINMIND_URL
+            return _stamp(result)
+        return _stamp(pd.DataFrame(columns=["trade_date", "mtx_oi_long", "mtx_oi_short", "mtx_oi_net", "mtx_institutional_source"]))
     result = frame.groupby("trade_date", as_index=False).sum(numeric_only=True)
     result["mtx_oi_net"] = result["mtx_oi_long"] - result["mtx_oi_short"]
+    result["mtx_institutional_source"] = TAIFEX_MTX
     return _stamp(result)
 
 
@@ -600,13 +758,13 @@ def build_panel(start: date, end: date) -> pd.DataFrame:
     specs = {
         "taiex": {"columns": ["close_price"], "source": TAIEX_API, "unit": "index points", "fetched_at": taiex.attrs.get("fetched_at")},
         "institutional": {"columns": ["inst_total_net_amount"], "source": INDUSTRIES_API, "unit": "TWD", "fetched_at": datasets["institutional"].attrs.get("fetched_at"), "missing_reason": "always-stock institutional endpoint returned no rows for this Taiwan date"},
-        "tw_vix": {"columns": ["tw_vix"], "source": TAIFEX_VIX_MONTH, "series_id": "TAIFEX Taiwan VIX", "unit": "index points", "fetched_at": datasets["tw_vix"].attrs.get("fetched_at"), "missing_reason": "TAIFEX Taiwan VIX has no observation for this date"},
+        "tw_vix": {"columns": ["tw_vix"], "source": TAIFEX_VIX_MONTH, "source_column": "tw_vix_source", "series_id": "TAIFEX Taiwan VIX", "unit": "index points", "fetched_at": datasets["tw_vix"].attrs.get("fetched_at"), "missing_reason": "TAIFEX Taiwan VIX and its public mirror have no observation for this date"},
         "us_vix": {"columns": ["us_vix"], "source": datasets["us_vix"].attrs.get("source_url", CBOE_VIX_CSV), "series_id": datasets["us_vix"].attrs.get("series_id", "VIX"), "unit": "index points", "observation_date_column": "us_vix_observation_date", "fetched_at": datasets["us_vix"].attrs.get("fetched_at"), "missing_reason": "US VIX source has no observation for this date or was not yet published"},
         "us10y": {"columns": ["us10y"], "source": datasets["us10y"].attrs.get("source_url", TREASURY_XML), "series_id": datasets["us10y"].attrs.get("series_id", "BC_10YEAR"), "unit": "percent", "observation_date_column": "us10y_observation_date", "fetched_at": datasets["us10y"].attrs.get("fetched_at"), "missing_reason": "US 10-year yield source has no observation for this date or was not yet published"},
         "usd_twd": {"columns": ["usd_twd"], "source": CBC_USD_TWD, "series_id": "NTD/USD", "unit": "TWD per USD", "fetched_at": datasets["usd_twd"].attrs.get("fetched_at"), "missing_reason": "CBC has no Taiwan-business-day NTD/USD close for this date or was not yet published"},
         "gold": {"columns": ["gold"], "source": "Yahoo Finance chart API", "series_id": "GC=F", "unit": "USD per troy ounce", "fetched_at": datasets["gold"].attrs.get("fetched_at"), "missing_reason": "Yahoo GC=F has no observation for this date or was not yet published"},
-        "mtx_institutional": {"columns": ["mtx_oi_long", "mtx_oi_short"], "source": TAIFEX_MTX, "series_id": "MTX", "unit": "contracts", "session": "institutional OI table; not session-mixed with night OHLC", "fetched_at": datasets["mtx_institutional"].attrs.get("fetched_at"), "missing_reason": "TAIFEX MTX institutional OI table returned no long/short positions for this date"},
-        "mtx_general": {"columns": ["mtx_day_oi"], "source": TAIFEX_DAILY, "series_id": "MTX", "unit": "contracts", "session": "一般交易時段", "fetched_at": datasets["mtx_general"].attrs.get("fetched_at"), "missing_reason": "TAIFEX MTX general-session table returned no total OI for this date"},
+        "mtx_institutional": {"columns": ["mtx_oi_long", "mtx_oi_short"], "source": TAIFEX_MTX, "source_column": "mtx_institutional_source", "series_id": "MTX", "unit": "contracts", "session": "institutional OI table; not session-mixed with night OHLC", "fetched_at": datasets["mtx_institutional"].attrs.get("fetched_at"), "missing_reason": "TAIFEX and FinMind returned no MTX long/short positions for this date"},
+        "mtx_general": {"columns": ["mtx_day_oi"], "source": TAIFEX_DAILY, "source_column": "mtx_general_source", "series_id": "MTX", "unit": "contracts", "session": "一般交易時段", "fetched_at": datasets["mtx_general"].attrs.get("fetched_at"), "missing_reason": "TAIFEX and FinMind returned no MTX general-session OI for this date"},
     }
     return attach_source_metadata(panel, specs)
 

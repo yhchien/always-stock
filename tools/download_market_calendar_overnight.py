@@ -25,10 +25,13 @@ import pandas as pd
 import requests
 
 from tools.download_market_calendar_data import (
+    FINMIND_URL,
     FRED_CSV,
     align_external_observations,
     attach_source_metadata,
     fetch_fred,
+    fetch_finmind_dataset,
+    select_finmind_front_contract,
 )
 
 
@@ -223,8 +226,13 @@ def fetch_taifex_session(start: date, end: date, commodity_id: str, prefix: str)
         prefix + "_night_low",
         prefix + "_night_close",
         prefix + "_night_volume",
+        prefix + "_night_source",
     ]
-    for range_start, range_end in _month_ranges(start, end):
+    # Do not ask the exchange for a future target session.  For a Monday
+    # forecast, the latest completed Friday/holiday-adjacent night session is
+    # remapped to Monday below.
+    effective_end = min(end, date.today())
+    for range_start, range_end in _month_ranges(start, effective_end):
         response = None
         for attempt in range(1, TAIFEX_RETRIES + 1):
             try:
@@ -281,9 +289,42 @@ def fetch_taifex_session(start: date, end: date, commodity_id: str, prefix: str)
                     prefix + "_night_low": _number(row["最低價"]),
                     prefix + "_night_close": _number(row["收盤價"]),
                     prefix + "_night_volume": _number(row["成交量"]),
+                    prefix + "_night_source": TAIFEX_DAILY,
                 }
             )
     if not rows:
+        fallback = fetch_finmind_dataset(
+            "TaiwanFuturesDaily", commodity_id, start, effective_end
+        )
+        if not fallback.empty:
+            fallback = fallback[
+                fallback.get("trading_session", pd.Series(dtype=str))
+                .astype(str)
+                .str.lower()
+                .isin({"after_market", "after-market", "盤後"})
+            ]
+            fallback = select_finmind_front_contract(fallback)
+            if not fallback.empty:
+                fallback = fallback.rename(
+                    columns={
+                        "date": "trade_date",
+                        "open": prefix + "_night_open",
+                        "max": prefix + "_night_high",
+                        "min": prefix + "_night_low",
+                        "close": prefix + "_night_close",
+                        "volume": prefix + "_night_volume",
+                    }
+                )
+                fallback[prefix + "_night_source"] = FINMIND_URL
+                return fallback[[
+                    "trade_date",
+                    prefix + "_night_open",
+                    prefix + "_night_high",
+                    prefix + "_night_low",
+                    prefix + "_night_close",
+                    prefix + "_night_volume",
+                    prefix + "_night_source",
+                ]]
         return pd.DataFrame(columns=columns)
     frame = pd.DataFrame(rows).sort_values(["trade_date", "expiry_key", "pure_month"], ascending=[True, True, False])
     return frame.drop_duplicates("trade_date", keep="first").drop(columns=["expiry", "expiry_key", "pure_month"])
@@ -328,6 +369,13 @@ def build_overnight(start: date, end: date, target_dates: Iterable[str] | None =
     for commodity, prefix in (("TX", "tx"), ("MTX", "mtx")):
         frame = fetch_taifex_session(start, end, commodity, prefix)
         frame = _map_latest_taifex_session_to_target(frame, prefix, target_dates)
+        if not frame.empty:
+            source_details[prefix + "_night"] = {
+                "source": frame[prefix + "_night_source"].dropna().iloc[0]
+                if prefix + "_night_source" in frame and frame[prefix + "_night_source"].notna().any()
+                else TAIFEX_DAILY,
+                "series_id": commodity,
+            }
         taifex_frames.append(frame)
     alignment_dates = sorted(
         set(target_dates or [])
@@ -374,8 +422,8 @@ def build_overnight(start: date, end: date, target_dates: Iterable[str] | None =
         "us_es": {"columns": ["us_es_change"], "source": source_details.get("us_es", {}).get("source", YAHOO_CHART), "series_id": source_details.get("us_es", {}).get("series_id", "ES=F"), "unit": "percent change", "missing_reason": "Yahoo/Stooq ES continuous future has no observation for this date or was not yet published"},
         "us_nq": {"columns": ["us_nq_change"], "source": source_details.get("us_nq", {}).get("source", YAHOO_CHART), "series_id": source_details.get("us_nq", {}).get("series_id", "NQ=F"), "unit": "percent change", "missing_reason": "Yahoo/Stooq NQ continuous future has no observation for this date or was not yet published"},
         "us_ym": {"columns": ["us_ym_change"], "source": source_details.get("us_ym", {}).get("source", YAHOO_CHART), "series_id": source_details.get("us_ym", {}).get("series_id", "YM=F"), "unit": "percent change", "missing_reason": "Yahoo/Stooq YM continuous future has no observation for this date or was not yet published"},
-        "tx_night": {"columns": ["tx_night_close"], "source": TAIFEX_DAILY, "series_id": "TX", "unit": "index points", "session": "盤後", "observation_date_column": "tx_night_observation_date", "missing_reason": "TAIFEX TX after-hours session has no row for this trading date"},
-        "mtx_night": {"columns": ["mtx_night_close"], "source": TAIFEX_DAILY, "series_id": "MTX", "unit": "index points", "session": "盤後", "observation_date_column": "mtx_night_observation_date", "missing_reason": "TAIFEX MTX after-hours session has no row for this trading date"},
+        "tx_night": {"columns": ["tx_night_close"], "source": TAIFEX_DAILY, "source_column": "tx_night_source", "series_id": "TX", "unit": "index points", "session": "盤後", "observation_date_column": "tx_night_observation_date", "missing_reason": "TAIFEX and FinMind returned no TX after-hours session for this trading date"},
+        "mtx_night": {"columns": ["mtx_night_close"], "source": TAIFEX_DAILY, "source_column": "mtx_night_source", "series_id": "MTX", "unit": "index points", "session": "盤後", "observation_date_column": "mtx_night_observation_date", "missing_reason": "TAIFEX and FinMind returned no MTX after-hours session for this trading date"},
     }
     return attach_source_metadata(result, specs)
 
