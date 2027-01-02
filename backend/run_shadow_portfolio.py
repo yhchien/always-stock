@@ -186,7 +186,12 @@ def main(argv: list) -> int:
     try:
         from app.database import SessionLocal, engine
         from app.signals import shadow_portfolio as sp
-        from app.trading_calendar import is_trading_day
+        from app.trading_calendar import (
+            ensure_trading_calendar_tables,
+            calendar_years_for,
+            is_trading_day,
+            sync_calendar_years,
+        )
     except Exception:
         logger.exception("Failed to import shadow_portfolio modules")
         return EXIT_DB_ERROR
@@ -212,7 +217,9 @@ def main(argv: list) -> int:
         return EXIT_NO_DATA
 
     try:
+        ensure_trading_calendar_tables(engine)
         with SessionLocal() as db:
+            sync_calendar_years(db, calendar_years_for(target_date), best_effort=True)
             has_trade_data = is_trading_day(db, target_date)
     except Exception:
         logger.exception("Failed to check trading day for target_date=%s", target_date)

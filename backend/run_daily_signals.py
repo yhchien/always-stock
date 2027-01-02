@@ -121,7 +121,12 @@ def main(argv: list) -> int:
         from app.signals.outcome_metrics import refresh_incremental_outcomes
         from app.signals.jev_shadow import ensure_jev_cache_table
         from app.signals.pipeline import run_signal_pipeline_sync
-        from app.trading_calendar import is_trading_day
+        from app.trading_calendar import (
+            ensure_trading_calendar_tables,
+            calendar_years_for,
+            is_trading_day,
+            sync_calendar_years,
+        )
     except Exception:
         logger.exception("Failed to import pipeline modules")
         return EXIT_DB_ERROR
@@ -131,7 +136,9 @@ def main(argv: list) -> int:
     # 週末/國定假日若不在此攔下，會直接沿用上個交易日的資料重跑一次分析
     # （白白多打一次 LLM，還多一次觸發下游驗證失敗的機會）。
     try:
+        ensure_trading_calendar_tables(engine)
         with SessionLocal() as db:
+            sync_calendar_years(db, calendar_years_for(target_date), best_effort=True)
             has_trade_data = is_trading_day(db, target_date)
     except Exception:
         logger.exception("Failed to check trading day for target_date=%s", target_date)

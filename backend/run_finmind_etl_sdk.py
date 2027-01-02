@@ -231,6 +231,34 @@ class FinMindETLOrchestratorSDK:
         }
 
         try:
+            # The official calendar prevents a known holiday from consuming
+            # FinMind quota.  Keep the legacy daily-price fallback below for
+            # UNKNOWN dates and for historical range backfills.
+            if start_date == end_date:
+                from app.database import engine
+                from app.trading_calendar import (
+                    STATUS_CLOSED,
+                    calendar_years_for,
+                    ensure_trading_calendar_tables,
+                    get_calendar_status,
+                    sync_calendar_years,
+                )
+
+                ensure_trading_calendar_tables(engine)
+                sync_calendar_years(db, calendar_years_for(start_date), best_effort=True)
+                calendar_status = get_calendar_status(db, start_date)
+                if calendar_status.status == STATUS_CLOSED:
+                    result["results"]["daily_price"] = {
+                        "status": "holiday",
+                        "reason": calendar_status.reason,
+                    }
+                    result["status"] = "holiday"
+                    logger.info(
+                        "Official trading calendar marks %s CLOSED; skipping FinMind ETL",
+                        start_date,
+                    )
+                    return result
+
             # 0. stocks_master 更新（FinMind TaiwanStockInfo + TaiwanStockIndustryChain）
             #    非 CRITICAL：失敗只 warn，不影響後續 price/flow 寫入
             if "stocks_master" in active_steps:

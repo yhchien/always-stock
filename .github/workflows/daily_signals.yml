@@ -105,6 +105,17 @@ jobs:
           echo "target_date=$TARGET_DATE" >> "$GITHUB_OUTPUT"
           echo "Target date (Taipei): $TARGET_DATE"
 
+      - name: Sync official Taiwan trading calendar
+        working-directory: backend
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          TARGET_DATE: ${{ steps.resolve.outputs.target_date }}
+        run: |
+          # Best effort: a calendar endpoint outage must not turn a known
+          # no-data day into a pipeline failure. The runner still fails closed
+          # when the requested date has no observed price data.
+          python3 sync_market_trading_calendar.py --date "$TARGET_DATE"
+
       - name: Check target trading day
         id: trading_day
         working-directory: backend

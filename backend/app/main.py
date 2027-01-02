@@ -269,12 +269,23 @@ def _ensure_market_regime_v2_tables() -> None:
 
 
 def _ensure_market_calendar_tables() -> None:
-    """啟動時確保台股行事曆預測歷史表存在。"""
+    """啟動時確保台股行事曆預測與交易日曆表存在。"""
     from app.database import Base, engine
-    from app.models import MarketCalendarPrediction  # noqa: F401 — 註冊 metadata
+    from app.models import (  # noqa: F401 — 註冊 metadata
+        MarketCalendarPrediction,
+        MarketTradingCalendar,
+        MarketTradingCalendarOverride,
+    )
 
     try:
-        Base.metadata.create_all(bind=engine, tables=[MarketCalendarPrediction.__table__])
+        Base.metadata.create_all(
+            bind=engine,
+            tables=[
+                MarketCalendarPrediction.__table__,
+                MarketTradingCalendar.__table__,
+                MarketTradingCalendarOverride.__table__,
+            ],
+        )
     except Exception:
         logger.exception("Failed to create market calendar prediction table at startup")
 

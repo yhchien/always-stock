@@ -1233,6 +1233,52 @@ class MarketCalendarOvernight(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
 
+class MarketTradingCalendar(Base):
+    """Authoritative Taiwan cash-market session calendar.
+
+    The annual TWSE schedule is the baseline. ``daily_price`` remains an
+    observed-data check, not the source of future holiday knowledge.
+    """
+
+    __tablename__ = "market_trading_calendar"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    market = Column(String(24), nullable=False, default="TW_STOCK", index=True)
+    trade_date = Column(Date, nullable=False, index=True)
+    status = Column(String(16), nullable=False)  # OPEN | CLOSED | UNKNOWN
+    reason = Column(Text, nullable=True)
+    source = Column(String(64), nullable=False)
+    source_url = Column(Text, nullable=True)
+    source_version = Column(String(32), nullable=True)
+    observed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("market", "trade_date", name="uq_market_trading_calendar_market_date"),
+    )
+
+
+class MarketTradingCalendarOverride(Base):
+    """Audited last-mile override for late official closure/opening notices."""
+
+    __tablename__ = "market_trading_calendar_overrides"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    market = Column(String(24), nullable=False, default="TW_STOCK", index=True)
+    trade_date = Column(Date, nullable=False, index=True)
+    status = Column(String(16), nullable=False)  # OPEN | CLOSED
+    reason = Column(Text, nullable=False)
+    source = Column(String(64), nullable=False)
+    source_url = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("market", "trade_date", name="uq_market_trading_calendar_override_market_date"),
+    )
+
+
 class ShadowVirtualPortfolio(Base):
     """
     魚尾每日模擬交易（Shadow Portfolio）Phase 1：把獨立沙盒 fishtail_backtest/ 反覆驗證過的

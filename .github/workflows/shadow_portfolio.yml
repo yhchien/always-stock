@@ -40,6 +40,18 @@ jobs:
         run: |
           pip install --quiet -r backend/requirements.txt
 
+      - name: Sync official Taiwan trading calendar
+        working-directory: backend
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          INPUT_DATE: ${{ github.event.inputs.target_date }}
+        run: |
+          if [ -n "$INPUT_DATE" ]; then
+            python3 sync_market_trading_calendar.py --date "$INPUT_DATE"
+          else
+            python3 sync_market_trading_calendar.py
+          fi
+
       - name: Run shadow portfolio strategy
         id: shadow
         working-directory: backend

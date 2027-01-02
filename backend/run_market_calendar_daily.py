@@ -87,6 +87,13 @@ def _is_weekday(target_date: date) -> bool:
     return target_date.weekday() < 5
 
 
+def _calendar_default_target_date(now: date, db) -> Optional[date]:
+    """Resolve the next explicitly OPEN Taiwan cash-market session."""
+    from app.trading_calendar import next_open_day
+
+    return next_open_day(db, now, include_start=True)
+
+
 def _factor_snapshot(row: pd.Series) -> Dict[str, Any]:
     groups: Dict[str, Dict[str, Optional[float]]] = {}
     total = 0
@@ -514,17 +521,67 @@ def main() -> int:
     parser.add_argument("--target-date", type=date.fromisoformat)
     parser.add_argument("--history-days", type=int, default=120)
     args = parser.parse_args()
+
+    from app.trading_calendar import (
+        STATUS_OPEN,
+        calendar_years_for,
+        ensure_trading_calendar_tables,
+        get_calendar_status,
+        sync_calendar_years,
+    )
+
+    ensure_trading_calendar_tables(engine)
     now = datetime.now(ZoneInfo("Asia/Taipei")).date()
-    target_date = args.target_date or _default_target_date(now)
-    if not _is_weekday(target_date):
-        result = {
-            "status": "skipped",
-            "reason": "target date is a weekend",
-            "target_date": target_date.isoformat(),
-        }
-        logger.info("market-calendar skipped non-trading target date %s", target_date)
-        print(json.dumps(result, ensure_ascii=False))
-        return 0
+    sync_years = calendar_years_for(now)
+    if args.target_date is not None:
+        sync_years.update(calendar_years_for(args.target_date))
+    with SessionLocal() as calendar_db:
+        sync_calendar_years(calendar_db, sync_years, best_effort=True)
+        if args.target_date is not None:
+            target_date = args.target_date
+            status = get_calendar_status(calendar_db, target_date)
+            if status.status != STATUS_OPEN:
+                result = {
+                    "status": "skipped",
+                    "reason": f"target date is {status.status.lower()}",
+                    "calendar_reason": status.reason,
+                    "target_date": target_date.isoformat(),
+                }
+                logger.info(
+                    "market-calendar skipped target date %s status=%s reason=%s",
+                    target_date,
+                    status.status,
+                    status.reason,
+                )
+                print(json.dumps(result, ensure_ascii=False))
+                return 0
+        else:
+            today_status = get_calendar_status(calendar_db, now)
+            if now.weekday() < 5 and today_status.status == "CLOSED":
+                result = {
+                    "status": "skipped",
+                    "reason": "today is a weekday market holiday",
+                    "calendar_reason": today_status.reason,
+                    "target_date": now.isoformat(),
+                }
+                logger.info(
+                    "market-calendar skipped weekday holiday %s reason=%s",
+                    now,
+                    today_status.reason,
+                )
+                print(json.dumps(result, ensure_ascii=False))
+                return 0
+
+            target_date = _calendar_default_target_date(now, calendar_db)
+            if target_date is None:
+                result = {
+                    "status": "skipped",
+                    "reason": "trading calendar is unknown; no forecast generated",
+                    "target_date": now.isoformat(),
+                }
+                logger.warning("market-calendar skipped because next open session is UNKNOWN")
+                print(json.dumps(result, ensure_ascii=False))
+                return 0
     result = generate_daily_prediction(target_date, history_days=args.history_days)
     print(json.dumps(result, ensure_ascii=False))
     return 0
